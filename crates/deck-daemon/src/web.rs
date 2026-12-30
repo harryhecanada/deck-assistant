@@ -361,94 +361,126 @@ async fn post_voice_prompt(
         hub.next_turn_id
     };
 
-    let result = match state.harness.send_turn(&text).await {
-        Ok(mut rx) => {
-            let mut reply = String::new();
-            let mut err_msg = None;
-            while let Some(ev) = rx.recv().await {
-                match ev {
-                    HarnessEvent::Delta(chunk) => {
-                        if !reply.is_empty() && !chunk.starts_with(' ') && !reply.ends_with('\n') {
-                            reply.push('\n');
+    // Run the harness turn in a detached task so HTTP client disconnects or timeouts
+    // cannot cancel cleanup and leave `assistant_state` stuck in `processing` or media ducked.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let task_state = state.clone();
+    tokio::spawn(async move {
+        let turn_future = async {
+            match task_state.harness.send_turn(&text).await {
+                Ok(mut rx) => {
+                    let mut reply = String::new();
+                    let mut err_msg = None;
+                    while let Some(ev) = rx.recv().await {
+                        match ev {
+                            HarnessEvent::Delta(chunk) => {
+                                if !reply.is_empty()
+                                    && !chunk.starts_with(' ')
+                                    && !reply.ends_with('\n')
+                                {
+                                    reply.push('\n');
+                                }
+                                reply.push_str(&chunk);
+                                let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
+                                    turn_id,
+                                    delta: chunk,
+                                });
+                            }
+                            HarnessEvent::ToolCall { name, args } => {
+                                let snippet = format!("[tool:{name} {args}]");
+                                reply.push_str(&snippet);
+                                let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
+                                    turn_id,
+                                    delta: snippet,
+                                });
+                            }
+                            HarnessEvent::Done => break,
+                            HarnessEvent::Error(msg) => {
+                                err_msg = Some(msg);
+                                break;
+                            }
                         }
-                        reply.push_str(&chunk);
-                        let _ = state.ws_tx.send(WsMessage::HarnessDelta {
-                            turn_id,
-                            delta: chunk,
-                        });
                     }
-                    HarnessEvent::ToolCall { name, args } => {
-                        let snippet = format!("[tool:{name} {args}]");
-                        reply.push_str(&snippet);
-                        let _ = state.ws_tx.send(WsMessage::HarnessDelta {
-                            turn_id,
-                            delta: snippet,
-                        });
-                    }
-                    HarnessEvent::Done => break,
-                    HarnessEvent::Error(msg) => {
-                        err_msg = Some(msg);
-                        break;
+                    if let Some(msg) = err_msg {
+                        Err(msg)
+                    } else {
+                        Ok(reply)
                     }
                 }
+                Err(err) => Err(err.to_string()),
             }
-            if let Some(msg) = err_msg {
-                Err(msg)
-            } else {
-                Ok(reply)
-            }
-        }
-        Err(err) => Err(err.to_string()),
-    };
+        };
 
-    state.unduck_media().await;
+        let result = match tokio::time::timeout(Duration::from_secs(90), turn_future).await {
+            Ok(res) => res,
+            Err(_) => Err("harness turn timed out after 90s".into()),
+        };
 
-    match result {
-        Ok(reply) => {
-            {
-                let mut hub = state.hub.write().await;
-                hub.assistant_state = AssistantState::Idle;
+        task_state.unduck_media().await;
+
+        let resp = match result {
+            Ok(reply) => {
+                {
+                    let mut hub = task_state.hub.write().await;
+                    hub.assistant_state = AssistantState::Idle;
+                }
+                let saved_id = task_state
+                    .push_turn("assistant", reply.clone(), "harness")
+                    .await;
+                let _ = task_state.ws_tx.send(WsMessage::HarnessDone {
+                    turn_id: saved_id,
+                    reply: reply.clone(),
+                });
+                task_state.play_chime(ChimeKind::Done);
+                let snap = task_state.snapshot().await;
+                let _ = task_state.ws_tx.send(WsMessage::Snapshot {
+                    snapshot: snap.clone(),
+                });
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "handled_locally": false,
+                        "reply": reply,
+                        "snapshot": snap,
+                    })),
+                )
             }
-            let saved_id = state.push_turn("assistant", reply.clone(), "harness").await;
-            let _ = state.ws_tx.send(WsMessage::HarnessDone {
-                turn_id: saved_id,
-                reply: reply.clone(),
-            });
-            state.play_chime(ChimeKind::Done);
-            let snap = state.snapshot().await;
-            let _ = state.ws_tx.send(WsMessage::Snapshot {
-                snapshot: snap.clone(),
-            });
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "handled_locally": false,
-                    "reply": reply,
-                    "snapshot": snap,
-                })),
-            )
-        }
-        Err(err) => {
-            {
-                let mut hub = state.hub.write().await;
-                hub.assistant_state = AssistantState::Idle;
+            Err(err) => {
+                {
+                    let mut hub = task_state.hub.write().await;
+                    hub.assistant_state = AssistantState::Idle;
+                }
+                let msg = format!("Harness error: {err}");
+                task_state
+                    .push_turn("assistant", msg.clone(), "harness")
+                    .await;
+                let snap = task_state.snapshot().await;
+                let _ = task_state.ws_tx.send(WsMessage::Snapshot {
+                    snapshot: snap.clone(),
+                });
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "handled_locally": false,
+                        "error": err,
+                        "reply": msg,
+                        "snapshot": snap,
+                    })),
+                )
             }
-            let msg = format!("Harness error: {err}");
-            state.push_turn("assistant", msg.clone(), "harness").await;
-            let snap = state.snapshot().await;
-            let _ = state.ws_tx.send(WsMessage::Snapshot {
-                snapshot: snap.clone(),
-            });
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "handled_locally": false,
-                    "error": err,
-                    "reply": msg,
-                    "snapshot": snap,
-                })),
-            )
-        }
+        };
+        let _ = done_tx.send(resp);
+    });
+
+    match done_rx.await {
+        Ok(resp) => resp,
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "handled_locally": false,
+                "error": "harness task terminated unexpectedly",
+            })),
+        ),
     }
 }
 
