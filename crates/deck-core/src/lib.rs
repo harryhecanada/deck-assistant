@@ -9,6 +9,7 @@ pub use config::{
 };
 pub use domain::{
     Alarm, ConversationTurn, DeviceState, SmartDomain, SmartEntity, Timer, TimerStatus, UiSnapshot,
+    API_VERSION,
 };
 pub use ipc::{decode_ndjson_line, encode_ndjson_line, AssistantEvent, IpcRequest, IpcResponse};
 pub use state::{AssistantState, StateEvent, StateTransitionError};

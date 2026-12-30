@@ -6,12 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse};
+use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use deck_audio_in::ChimeKind;
-use deck_core::{AssistantState, StateEvent, TimerStatus, UiSnapshot};
+use deck_core::{AssistantState, StateEvent, TimerStatus, UiSnapshot, API_VERSION};
 use deck_harness::HarnessEvent;
 use deck_session::{detect_current_session, execute_switch_plan, plan_switch, SessionMode};
 use futures_util::{SinkExt, StreamExt};
@@ -24,11 +24,35 @@ use crate::hardware;
 use crate::smarthome;
 use crate::state::{AppState, WsMessage};
 
-const EMBEDDED_UI_HTML: &str = include_str!("../ui/index.html");
+const FALLBACK_STATUS_HTML: &str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Deck Assistant API Ready</title>
+<style>
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #090f1c; color: #f2f6ff; display: grid; place-items: center; min-height: 100vh; padding: 24px; }
+  main { max-width: 620px; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.14); border-radius: 18px; padding: 28px; }
+  h1 { margin: 0 0 12px; font-size: 26px; }
+  p { color: #a7b7d4; line-height: 1.5; }
+  code { background: rgba(255,255,255,0.1); padding: 2px 6px; border-radius: 6px; color: #7cc4ff; }
+  a { color: #7cc4ff; }
+</style>
+</head>
+<body>
+  <main>
+    <h1>Deck Assistant Daemon Ready</h1>
+    <p>The backend HTTP &amp; WebSocket API (v1) is running, but no static frontend bundle was found.</p>
+    <p>Deploy <code>deck-assistant-ui</code> to <code>~/.local/share/deck-assistant/ui/</code> or <code>/usr/share/deck-assistant/ui/</code> (or configure <code>[web].ui_dir</code>), then reload this page.</p>
+    <p>Diagnostics: <a href="/api/health">/api/health</a> · <a href="/api/snapshot">/api/snapshot</a></p>
+  </main>
+</body>
+</html>
+"#;
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get(serve_index))
+        .route("/api/health", get(get_health))
         .route("/api/snapshot", get(get_snapshot))
         .route("/ws", get(ws_handler))
         .route("/api/voice/prompt", post(post_voice_prompt))
@@ -47,12 +71,156 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/config/home-assistant", post(post_ha_config))
         .route("/api/wake/samples", get(get_wake_samples))
         .route("/api/wake/record", post(post_wake_record))
+        .fallback(serve_ui_asset)
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
-async fn serve_index() -> Html<&'static str> {
-    Html(EMBEDDED_UI_HTML)
+pub fn resolve_ui_dir(configured: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        let dir = PathBuf::from(raw);
+        return dir.join("index.html").is_file().then_some(dir);
+    }
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let user_ui = home.join(".local/share/deck-assistant/ui");
+        if user_ui.join("index.html").is_file() {
+            return Some(user_ui);
+        }
+    }
+
+    let system_ui = PathBuf::from("/usr/share/deck-assistant/ui");
+    if system_ui.join("index.html").is_file() {
+        return Some(system_ui);
+    }
+
+    None
+}
+
+async fn get_health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let resolved = resolve_ui_dir(state.ui_dir.as_deref());
+    let ui_available = resolved.is_some();
+    let ui_dir = resolved.map(|p| p.to_string_lossy().into_owned());
+    Json(json!({
+        "ok": true,
+        "api_version": API_VERSION,
+        "ui_dir": ui_dir,
+        "ui_available": ui_available,
+    }))
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn content_type_for_path(path: &FsPath) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+fn build_asset_response(status: StatusCode, content_type: &'static str, body: Vec<u8>) -> Response {
+    let mut resp = (status, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    resp
+}
+
+async fn serve_ui_asset(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
+    let raw_path = uri.path();
+    if raw_path == "/api" || raw_path.starts_with("/api/") || raw_path == "/ws" {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let Some(decoded) = percent_decode(raw_path) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+
+    if raw_path.contains("..")
+        || decoded.contains("..")
+        || raw_path.contains('\\')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let rel = decoded.trim_start_matches('/');
+    let rel_file = if rel.is_empty() { "index.html" } else { rel };
+
+    let Some(ui_dir) = resolve_ui_dir(state.ui_dir.as_deref()) else {
+        if rel_file == "index.html" {
+            return build_asset_response(
+                StatusCode::OK,
+                "text/html; charset=utf-8",
+                FALLBACK_STATUS_HTML.as_bytes().to_vec(),
+            );
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let Ok(canonical_root) = std::fs::canonicalize(&ui_dir) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let candidate = ui_dir.join(rel_file);
+    let Ok(canonical_target) = std::fs::canonicalize(&candidate) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    if !canonical_target.starts_with(&canonical_root) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if !canonical_target.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    match tokio::fs::read(&canonical_target).await {
+        Ok(bytes) => build_asset_response(
+            StatusCode::OK,
+            content_type_for_path(&canonical_target),
+            bytes,
+        ),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 async fn get_snapshot(State(state): State<Arc<AppState>>) -> Json<UiSnapshot> {
@@ -951,11 +1119,16 @@ mod tests {
 
     use super::*;
 
-    fn test_app() -> Router {
-        let cfg = AppConfig::default();
+    fn test_app_with_ui_dir(ui_dir: Option<String>) -> Router {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = ui_dir;
         let harness = build_harness(&cfg.harness).unwrap();
         let state = AppState::new(&cfg, harness, false);
         build_router(state)
+    }
+
+    fn test_app() -> Router {
+        test_app_with_ui_dir(Some("/nonexistent/deck-assistant-ui-test-dir".into()))
     }
 
     async fn json_body(resp: axum::response::Response) -> Value {
@@ -966,7 +1139,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serves_embedded_ui_and_snapshot() {
+    async fn health_endpoint_reports_api_version() {
+        let app = test_app();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["api_version"], 1);
+        assert_eq!(body["ui_available"], false);
+        assert!(body["ui_dir"].is_null());
+    }
+
+    #[tokio::test]
+    async fn serves_fallback_status_page_when_ui_dir_absent_and_snapshot() {
         let app = test_app();
         let resp = app
             .clone()
@@ -974,11 +1167,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
         let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
             .await
             .unwrap();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(html.contains("Deck Assistant"));
+        assert!(html.contains("deck-assistant-ui"));
 
         let snap_resp = app
             .oneshot(
@@ -991,8 +1193,114 @@ mod tests {
             .unwrap();
         assert_eq!(snap_resp.status(), StatusCode::OK);
         let snap: UiSnapshot = serde_json::from_value(json_body(snap_resp).await).unwrap();
+        assert_eq!(snap.api_version, 1);
         assert_eq!(snap.assistant_state, AssistantState::Idle);
         assert!(!snap.entities.is_empty());
+    }
+
+    #[tokio::test]
+    async fn serves_static_ui_files_and_rejects_path_traversal() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("deck-ui-static-test-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<!doctype html><h1>Deck UI</h1>").unwrap();
+        std::fs::write(dir.join("styles.css"), "body { color: white; }").unwrap();
+
+        let app = test_app_with_ui_dir(Some(dir.to_string_lossy().into_owned()));
+
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+        let health = json_body(health_resp).await;
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["api_version"], 1);
+        assert_eq!(health["ui_available"], true);
+        assert_eq!(health["ui_dir"], dir.to_string_lossy().as_ref());
+
+        let index_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(index_resp.status(), StatusCode::OK);
+        assert_eq!(
+            index_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(
+            index_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+        let index_bytes = axum::body::to_bytes(index_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(index_bytes.as_ref(), b"<!doctype html><h1>Deck UI</h1>");
+
+        let css_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/styles.css")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(css_resp.status(), StatusCode::OK);
+        assert_eq!(
+            css_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(
+            css_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-cache"
+        );
+        let css_bytes = axum::body::to_bytes(css_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(css_bytes.as_ref(), b"body { color: white; }");
+
+        let traversal_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/../etc/passwd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            traversal_resp.status() == StatusCode::BAD_REQUEST
+                || traversal_resp.status() == StatusCode::NOT_FOUND
+        );
+
+        let encoded_traversal_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/%2e%2e/etc/passwd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            encoded_traversal_resp.status() == StatusCode::BAD_REQUEST
+                || encoded_traversal_resp.status() == StatusCode::NOT_FOUND
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

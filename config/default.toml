@@ -45,6 +45,12 @@ socket_path = "/run/user/1000/deck-assistant.sock"
 
 [web]
 bind = "0.0.0.0:8930"
+# Optional directory containing static frontend assets (index.html, styles.css, api.js, app.js).
+# When unset, auto-resolves in order:
+#   1. $HOME/.local/share/deck-assistant/ui
+#   2. /usr/share/deck-assistant/ui
+#   3. Inline API-ready fallback status page
+# ui_dir = "/usr/share/deck-assistant/ui"
 
 [home_assistant]
 # Leave url/token unset to run in interactive demo mode

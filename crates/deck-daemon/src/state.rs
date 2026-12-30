@@ -4,7 +4,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use deck_audio_in::{ChimeKind, ChimePlayer};
 use deck_core::{
     Alarm, AppConfig, AssistantState, ConversationTurn, DeviceState, HarnessKind, SmartDomain,
-    SmartEntity, Timer, TimerStatus, UiSnapshot,
+    SmartEntity, Timer, TimerStatus, UiSnapshot, API_VERSION,
 };
 use deck_harness::AgentHarness;
 use deck_session::detect_current_session;
@@ -67,6 +67,7 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub ws_tx: broadcast::Sender<WsMessage>,
     pub hardware_enabled: bool,
+    pub ui_dir: Option<String>,
 }
 
 impl AppState {
@@ -110,6 +111,12 @@ impl AppState {
             next_turn_id: 2,
         };
 
+        let ui_dir = cfg
+            .web
+            .ui_dir
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+
         Arc::new(Self {
             hub: RwLock::new(hub),
             started_at: Instant::now(),
@@ -121,6 +128,7 @@ impl AppState {
             http: reqwest::Client::new(),
             ws_tx,
             hardware_enabled,
+            ui_dir,
         })
     }
 
@@ -141,6 +149,7 @@ impl AppState {
                 .unwrap_or(false);
 
         UiSnapshot {
+            api_version: API_VERSION,
             assistant_state: hub.assistant_state,
             audio_rms_db: hub.audio_rms_db,
             audio_level: hub.audio_level,

@@ -39,6 +39,12 @@ if [[ ! -f "${SYSCONFDIR}/deck-assistant/config.toml" ]]; then
         "${SYSCONFDIR}/deck-assistant/config.toml"
 fi
 
+install -d -m755 "${PREFIX}/share/deck-assistant/ui"
+UI_SOURCE_DIR="${UI_DIR:-${REPO_ROOT}/../deck-assistant-ui/public}"
+if [[ -f "${UI_SOURCE_DIR}/index.html" ]]; then
+    cp -a "${UI_SOURCE_DIR}/." "${PREFIX}/share/deck-assistant/ui/"
+fi
+
 for bin in deck-assistantd deck-assistant deck-mic; do
     if [[ -x "${REPO_ROOT}/target/release/${bin}" ]]; then
         install -Dm755 "${REPO_ROOT}/target/release/${bin}" "${PREFIX}/bin/${bin}"

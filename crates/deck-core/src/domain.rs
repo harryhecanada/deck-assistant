@@ -103,8 +103,16 @@ pub struct ConversationTurn {
     pub timestamp_unix: u64,
 }
 
+pub const API_VERSION: u32 = 1;
+
+fn default_api_version() -> u32 {
+    API_VERSION
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiSnapshot {
+    #[serde(default = "default_api_version")]
+    pub api_version: u32,
     pub assistant_state: AssistantState,
     pub audio_rms_db: f32,
     pub audio_level: f32,
@@ -130,6 +138,7 @@ mod tests {
     #[test]
     fn ui_snapshot_serializes_cleanly() {
         let snap = UiSnapshot {
+            api_version: API_VERSION,
             assistant_state: AssistantState::Idle,
             audio_rms_db: -48.0,
             audio_level: 0.1,
@@ -169,6 +178,7 @@ mod tests {
         };
         let raw = serde_json::to_string(&snap).unwrap();
         let parsed: UiSnapshot = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.api_version, API_VERSION);
         assert_eq!(parsed.timers[0].status, TimerStatus::Running);
         assert_eq!(parsed.entities[0].domain, SmartDomain::Light);
     }
