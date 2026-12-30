@@ -1004,7 +1004,11 @@ class VadHysteresisStateMachine:
         self.voiced_samples = 0
 
     def reopen_for_hold(self, speech_start: int | None = None) -> None:
-        """Reopen an ended utterance so Smart Turn can keep listening from its start."""
+        """Reopen an ended utterance from its start.
+
+        Leaves ``last_voice_end = 0`` (from ``reset()``) so throttled Smart Turn
+        rechecks can fire on subsequent silence frames faster than ``hangover_ms``.
+        """
         self.state = "active"
         if speech_start is not None:
             self.speech_start = max(0, int(speech_start))
@@ -1116,6 +1120,9 @@ def whisper_log_mel_features(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) 
         arr = arr[-target_len:]
     elif arr.size < target_len:
         arr = np.pad(arr, (target_len - arr.size, 0), mode="constant")
+    mean = arr.mean()
+    var = arr.var()
+    arr = ((arr - mean) / np.sqrt(var + np.float32(1e-7))).astype(np.float32, copy=False)
     pad = _WHISPER_N_FFT // 2
     padded = np.pad(arr, (pad, pad), mode="reflect")
     frames = np.lib.stride_tricks.sliding_window_view(padded, _WHISPER_N_FFT)[::_WHISPER_HOP_LENGTH][:-1]
@@ -1180,11 +1187,11 @@ class SmartTurnAnalyzer:
         """Return (is_complete, prob, elapsed_ms) or None if unavailable, empty, or failed."""
         if not self.available or self._session is None:
             return None
-        arr = np.asarray(audio, dtype=np.float32).reshape(-1)
-        if arr.size == 0:
-            return None
         t0 = time.monotonic()
         try:
+            arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+            if arr.size == 0:
+                return None
             features = whisper_log_mel_features(arr, sample_rate=sample_rate)
             outputs = self._session.run(None, {self._input_name: features})
         except Exception as exc:
@@ -3051,6 +3058,7 @@ def capture_command(
     emitted_start = False
     hold_started_at: float | None = None
     last_smart_turn_check: float | None = None
+    vad_saw_voice_since_hold = False
 
     while True:
         arr = mic.read()
@@ -3077,8 +3085,20 @@ def capture_command(
                 vad_end = time.monotonic()
                 log.info("[vad] onset timeout (%.1fs)", onset_timeout)
                 break
+        elif event == "continue":
+            if hold_started_at is not None and prob >= vad.keep_threshold:
+                vad_saw_voice_since_hold = True
         elif event == "end" and span is not None:
-            if smart_turn is not None and smart_turn.available:
+            if (
+                smart_turn is not None
+                and smart_turn.available
+                and SMART_TURN_MAX_HOLD_SECS > 0.0
+                and (span[1] - span[0]) < vad.max_utterance_samples
+            ):
+                if vad_saw_voice_since_hold:
+                    hold_started_at = None
+                    last_smart_turn_check = None
+                    vad_saw_voice_since_hold = False
                 hold_elapsed = 0.0 if hold_started_at is None else now - hold_started_at
                 if hold_started_at is not None and hold_elapsed >= SMART_TURN_MAX_HOLD_SECS:
                     log.info(
@@ -3096,10 +3116,11 @@ def capture_command(
                                 elapsed_ms,
                             )
                         else:
+                            post_now = time.monotonic()
                             if hold_started_at is None:
-                                hold_started_at = now
-                            last_smart_turn_check = now
-                            hold_elapsed = now - hold_started_at
+                                hold_started_at = post_now
+                            last_smart_turn_check = post_now
+                            hold_elapsed = post_now - hold_started_at
                             log.info(
                                 "[smart-turn] incomplete (p=%.2f, %.0fms) -> holding turn (%.1f/%.1fs)",
                                 prob,

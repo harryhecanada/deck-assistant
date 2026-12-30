@@ -2308,6 +2308,16 @@ class TestSmartTurnIntegration(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(long_feat)))
         self.assertTrue(np.array_equal(long_feat, exact_feat))
 
+    def test_whisper_log_mel_features_gain_invariance(self) -> None:
+        sr = 16000
+        t = np.arange(sr, dtype=np.float32) / sr
+        wav = (0.3 * np.sin(2.0 * math.pi * 440.0 * t)).astype(np.float32)
+        feat_full = sw.whisper_log_mel_features(wav, sample_rate=sr)
+        feat_quiet = sw.whisper_log_mel_features(wav * np.float32(0.1), sample_rate=sr)
+        self.assertTrue(np.all(np.isfinite(feat_full)))
+        self.assertTrue(np.all(np.isfinite(feat_quiet)))
+        self.assertTrue(np.allclose(feat_full, feat_quiet, atol=1e-2))
+
     def test_smart_turn_analyzer_mocked_onnxruntime(self) -> None:
         audio = np.full(1600, 0.1, dtype=np.float32)
 
@@ -2468,6 +2478,105 @@ class TestSmartTurnIntegration(unittest.TestCase):
         self.assertTrue(np.any(np.isclose(audio_max, 0.21, atol=1e-5)))
         self.assertGreaterEqual(len(always_incomplete.seen_lengths), 2)
         self.assertLessEqual(len(always_incomplete.seen_lengths), 4)
+
+    def test_capture_command_skips_hold_at_max_utterance_and_zero_max_hold(self) -> None:
+        import itertools
+
+        class _FakeMic:
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                self._frames = iter(frames)
+
+            def read(self) -> np.ndarray | None:
+                return next(self._frames, None)
+
+        class _SpySmartTurn:
+            def __init__(self) -> None:
+                self.available = True
+                self.calls = 0
+
+            def predict(self, _audio: np.ndarray, sample_rate: int = 16000):
+                self.calls += 1
+                return (False, 0.10, 5.0)
+
+        fake_events = types.SimpleNamespace(post=lambda *_a, **_kw: None)
+        speech_frames = [np.full(320, 0.20, dtype=np.float32) for _ in range(60)]
+        spy_max = _SpySmartTurn()
+        clock_max = itertools.count(0.0, 0.02)
+        with (
+            mock.patch.object(sw, "MAX_UTTERANCE_SECS", 1.0),
+            mock.patch.object(sw, "SMART_TURN_MAX_HOLD_SECS", 2.5),
+            mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock_max)),
+        ):
+            audio_max, vad_end_max = sw.capture_command(_FakeMic(speech_frames), fake_events, smart_turn=spy_max)
+        self.assertIsNotNone(vad_end_max)
+        self.assertIsNotNone(audio_max)
+        assert audio_max is not None
+        self.assertEqual(audio_max.size, 16000)
+        self.assertEqual(spy_max.calls, 0)
+
+        burst = [np.full(320, 0.20, dtype=np.float32) for _ in range(15)]
+        pause = [np.full(320, 0.0001, dtype=np.float32) for _ in range(40)]
+        spy_zero = _SpySmartTurn()
+        clock_zero = itertools.count(0.0, 0.02)
+        with (
+            mock.patch.object(sw, "SMART_TURN_MAX_HOLD_SECS", 0.0),
+            mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock_zero)),
+        ):
+            audio_zero, vad_end_zero = sw.capture_command(_FakeMic(burst + pause), fake_events, smart_turn=spy_zero)
+        self.assertIsNotNone(vad_end_zero)
+        self.assertIsNotNone(audio_zero)
+        self.assertEqual(spy_zero.calls, 0)
+
+    def test_capture_command_resets_hold_timer_when_speech_resumes(self) -> None:
+        import itertools
+
+        class _FakeMic:
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                self._frames = iter(frames)
+
+            def read(self) -> np.ndarray | None:
+                return next(self._frames, None)
+
+        class _FakeSmartTurn:
+            def __init__(self, results: list[tuple[bool, float, float]]) -> None:
+                self.available = True
+                self._results = iter(results)
+                self.seen_lengths: list[int] = []
+
+            def predict(self, audio: np.ndarray, sample_rate: int = 16000):
+                self.seen_lengths.append(int(audio.size))
+                return next(self._results, (True, 0.9, 5.0))
+
+        fake_events = types.SimpleNamespace(post=lambda *_a, **_kw: None)
+        burst1 = [np.full(320, 0.21, dtype=np.float32) for _ in range(15)]
+        pause1 = [np.full(320, 0.0001, dtype=np.float32) for _ in range(38)]
+        # 40 frames (0.8s) of resumed speech + 38 frames (0.76s) silence > SMART_TURN_MAX_HOLD_SECS (0.6s).
+        burst2 = [np.full(320, 0.31, dtype=np.float32) for _ in range(40)]
+        pause2 = [np.full(320, 0.0001, dtype=np.float32) for _ in range(38)]
+        tail_silence = [np.full(320, 0.0001, dtype=np.float32) for _ in range(30)]
+        frames = burst1 + pause1 + burst2 + pause2 + tail_silence
+
+        fake_st = _FakeSmartTurn(
+            [
+                (False, 0.20, 10.0),  # end #1 -> starts hold #1
+                (False, 0.25, 10.0),  # end #2 -> only called if hold #1 timer was reset
+                (True, 0.90, 10.0),   # recheck during hold #2 -> commits
+            ]
+        )
+        clock = itertools.count(0.0, 0.02)
+        with (
+            mock.patch.object(sw, "SMART_TURN_RECHECK_SECS", 0.35),
+            mock.patch.object(sw, "SMART_TURN_MAX_HOLD_SECS", 0.6),
+            mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock)),
+        ):
+            audio, vad_end = sw.capture_command(_FakeMic(frames), fake_events, smart_turn=fake_st)
+
+        self.assertIsNotNone(vad_end)
+        self.assertIsNotNone(audio)
+        assert audio is not None
+        self.assertEqual(len(fake_st.seen_lengths), 3)
+        self.assertTrue(np.any(np.isclose(audio, 0.21, atol=1e-5)))
+        self.assertTrue(np.any(np.isclose(audio, 0.31, atol=1e-5)))
 
 
 if __name__ == "__main__":
