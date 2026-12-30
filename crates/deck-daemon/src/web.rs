@@ -110,6 +110,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/voice/turn", post(post_voice_turn))
         .route("/api/voice/floor", get(get_voice_floor))
         .route("/api/voice/control", post(post_voice_control))
+        .route("/api/voice/hs/status", get(get_voice_hs_status))
         .route("/api/voice/vad", get(get_voice_vad).post(post_voice_vad))
         .route(
             "/api/voice/settings",
@@ -745,11 +746,45 @@ async fn get_voice_floor(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(state.floor_snapshot().await)
 }
 
+async fn get_voice_hs_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<crate::hs_services::HsStatusResponse> {
+    Json(state.hs_services.status().await)
+}
+
 async fn post_voice_control(
     State(state): State<Arc<AppState>>,
     Json(frame): Json<ControlFrame>,
 ) -> Json<crate::state::ControlFrameResult> {
-    Json(state.apply_control_frame(frame).await)
+    let reasoner_payload = match &frame {
+        ControlFrame::ReasonerUpdate {
+            job_id,
+            topic_epoch,
+            summary,
+            facts,
+            ..
+        } => Some((job_id.clone(), *topic_epoch, summary.clone(), facts.clone())),
+        _ => None,
+    };
+
+    let result = state.apply_control_frame(frame).await;
+
+    if let (Some((job_id, topic_epoch, summary, facts)), Some(decision)) =
+        (reasoner_payload, result.decision)
+    {
+        if decision != deck_core::ArbiterDecision::Discarded {
+            state.hs_services.spawn_reasoner_triage(
+                job_id,
+                topic_epoch,
+                decision,
+                result.floor_state,
+                summary,
+                facts,
+            );
+        }
+    }
+
+    Json(result)
 }
 
 async fn get_voice_settings(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -940,6 +975,28 @@ async fn post_voice_event(
         assistant_state = ?next_state,
         "voice event"
     );
+
+    if event == "done" && state.hs_services.config().decide_url.is_some() {
+        if let Some(assistant_text) = body
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        {
+            let user_text = {
+                let hub = state.hub.read().await;
+                hub.conversation
+                    .iter()
+                    .rev()
+                    .find(|t| t.role == "user")
+                    .map(|t| t.text.clone())
+            };
+            state
+                .hs_services
+                .spawn_retain_hygiene(user_text, assistant_text);
+        }
+    }
 
     let _ = state.ws_tx.send(WsMessage::VoiceEvent {
         event,
@@ -4679,6 +4736,36 @@ mod tests {
 
         drop(stream);
         server.abort();
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn voice_hs_status_endpoint_returns_non_secret_config_and_records() {
+        let (state, app) = test_state_and_app();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/voice/hs/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body["config"].is_object());
+        assert!(body["config"].get("api_key").is_none());
+        assert!(body["config"]["api_key_configured"].is_boolean());
+        assert_eq!(body["config"]["decide_model"], "hs-decide-1-flash");
+        assert!(body["config"]["retain_threshold"].is_number());
+        assert_eq!(body["config"]["embed_timeout_ms"], 200);
+        assert_eq!(body["config"]["rerank_timeout_ms"], 250);
+        assert_eq!(body["config"]["decide_timeout_ms"], 5000);
+        assert!(body["last_retain_hygiene"].is_null());
+        assert!(body["last_reasoner_triage"].is_null());
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 }

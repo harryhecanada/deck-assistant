@@ -23,6 +23,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 
 use crate::hardware;
+use crate::hs_services::HsServicesClient;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -320,6 +321,7 @@ pub struct AppState {
     pub screen_power: Arc<hardware::ScreenPowerManager>,
     pub continuous_voice: Mutex<ContinuousVoiceRuntime>,
     pub control_tx: mpsc::UnboundedSender<ControlFrame>,
+    pub hs_services: Arc<HsServicesClient>,
 }
 
 impl AppState {
@@ -441,6 +443,7 @@ impl AppState {
             screen_power,
             continuous_voice: Mutex::new(ContinuousVoiceRuntime::default()),
             control_tx,
+            hs_services: Arc::new(HsServicesClient::from_env()),
         })
     }
 
