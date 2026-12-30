@@ -18,8 +18,8 @@ use axum::{Json, Router};
 use deck_audio_in::ChimeKind;
 use deck_core::{
     extract_emotion_tag, is_safe_avatar_id, AssistantState, AudioSettingsPatch, AvatarInfo,
-    AvatarManifest, StateEvent, TimerStatus, TrainingStatus, UiSnapshot, ALLOWED_EMOTIONS,
-    API_VERSION,
+    AvatarManifest, ControlFrame, StateEvent, TimerStatus, TrainingStatus, UiSnapshot,
+    ALLOWED_EMOTIONS, API_VERSION,
 };
 use deck_harness::HarnessEvent;
 use deck_session::{detect_current_session, execute_switch_plan, plan_switch, SessionMode};
@@ -108,6 +108,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/voice/wake", post(post_voice_wake))
         .route("/api/voice/event", post(post_voice_event))
         .route("/api/voice/turn", post(post_voice_turn))
+        .route("/api/voice/floor", get(get_voice_floor))
+        .route("/api/voice/control", post(post_voice_control))
         .route("/api/voice/vad", get(get_voice_vad).post(post_voice_vad))
         .route(
             "/api/voice/settings",
@@ -339,6 +341,12 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
     }
     let init_audio = WsMessage::AudioSettings { settings, params };
     if let Ok(payload) = serde_json::to_string(&init_audio) {
+        if sender.send(Message::Text(payload)).await.is_err() {
+            return;
+        }
+    }
+    let init_floor = state.floor_state_ws_message().await;
+    if let Ok(payload) = serde_json::to_string(&init_floor) {
         if sender.send(Message::Text(payload)).await.is_err() {
             return;
         }
@@ -733,6 +741,17 @@ async fn post_voice_vad(
     }))
 }
 
+async fn get_voice_floor(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(state.floor_snapshot().await)
+}
+
+async fn post_voice_control(
+    State(state): State<Arc<AppState>>,
+    Json(frame): Json<ControlFrame>,
+) -> Json<crate::state::ControlFrameResult> {
+    Json(state.apply_control_frame(frame).await)
+}
+
 async fn get_voice_settings(State(state): State<Arc<AppState>>) -> Json<Value> {
     let (settings, params) = state.get_audio_settings().await;
     Json(json!({
@@ -839,6 +858,12 @@ struct VoiceEventBody {
     brightness_pct: Option<u8>,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    interrupted_text: Option<String>,
+    #[serde(default)]
+    no_reply: Option<bool>,
+    #[serde(default)]
+    floor_state: Option<String>,
 }
 
 async fn post_voice_event(
@@ -896,11 +921,20 @@ async fn post_voice_event(
         _ => {}
     }
 
+    state
+        .sync_floor_from_voice_event(
+            &event,
+            body.no_reply.unwrap_or(false),
+            body.interrupted_text.as_deref(),
+        )
+        .await;
+
     tracing::info!(
         event = %event,
         source = body.source.as_deref().unwrap_or("external"),
         keyword = body.keyword.as_deref().unwrap_or(""),
         reason = body.reason.as_deref().unwrap_or(""),
+        floor_state_hint = body.floor_state.as_deref().unwrap_or(""),
         assistant_state = ?next_state,
         "voice event"
     );
@@ -4130,5 +4164,395 @@ mod tests {
         drop(stream);
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_state_and_app() -> (Arc<AppState>, Router) {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(Arc::clone(&state));
+        (state, app)
+    }
+
+    async fn post_json(app: &Router, uri: &str, payload: Value) -> (StatusCode, Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = json_body(resp).await;
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn voice_floor_endpoint_returns_defaults_and_schema() {
+        let (state, app) = test_state_and_app();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/voice/floor")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["floor_state"], "dormant");
+        assert_eq!(body["assistant_state"], "idle");
+        assert_eq!(body["topic_epoch"], 0);
+        assert!(body["active_turn_id"].is_null());
+        assert_eq!(body["active_window_secs"], 12.0);
+        assert!(body["active_window_deadline"].is_null());
+        assert!(body["last_dormant_at"].is_null());
+        assert_eq!(body["belief_state"]["session_key"], "voice_deck_main");
+        assert_eq!(body["belief_state"]["topic_epoch"], 0);
+        assert_eq!(body["belief_state"]["pending_jobs"], json!([]));
+        assert_eq!(body["belief_state"]["ready_results"], json!([]));
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn voice_control_roundtrip_handles_cursor_cancel_reasoner_and_timeout() {
+        use deck_core::{FloorEvent, FloorState};
+
+        let (state, app) = test_state_and_app();
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        // Seed assistant turn and put FSM into speaking state.
+        state
+            .push_turn("assistant", "The living room lights are now on.".into(), "harness")
+            .await;
+        {
+            let mut rt = state.continuous_voice.lock().await;
+            rt.fsm.transition(&FloorEvent::Wake, 100.0, Some("turn_001".into())).unwrap();
+            rt.fsm.transition(&FloorEvent::EndOfTurn, 101.0, None).unwrap();
+            rt.fsm.transition(&FloorEvent::FirstTtsChunk, 102.0, None).unwrap();
+            rt.belief.bump_topic_epoch(Some("lights".into()));
+            rt.fsm.topic_epoch = rt.belief.topic_epoch;
+        }
+
+        // 1. barge_in_suspect leaves state intact.
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "barge_in_suspect",
+                "timestamp": 103.0,
+                "rms": 0.042,
+                "turn_id": "turn_001"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["kind"], "barge_in_suspect");
+        assert!(body["decision"].is_null());
+        assert_eq!(body["floor_state"], "speaking");
+        assert_eq!(body["assistant_state"], "speaking");
+        assert_eq!(
+            state.continuous_voice.lock().await.last_barge_in_suspect_ts,
+            Some(103.0)
+        );
+
+        // 2. playback_cursor + cancel_generation transitions speaking -> listening & truncates turn.
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "playback_cursor",
+                "timestamp": 103.3,
+                "turn_id": "turn_001",
+                "played_chars": 15,
+                "total_chars": 34,
+                "text_prefix": "The living room "
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["kind"], "playback_cursor");
+        assert!(body["decision"].is_null());
+        assert_eq!(body["floor_state"], "speaking");
+
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "cancel_generation",
+                "timestamp": 103.5,
+                "reason": "barge_in",
+                "turn_id": "turn_001"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["kind"], "cancel_generation");
+        assert!(body["decision"].is_null());
+        assert_eq!(body["floor_state"], "listening");
+        assert_eq!(body["assistant_state"], "listening");
+        assert_eq!(body["topic_epoch"], 1);
+        assert_eq!(body["active_turn_id"], "turn_001");
+        {
+            let hub = state.hub.read().await;
+            let last_assistant = hub
+                .conversation
+                .iter()
+                .rev()
+                .find(|t| t.role == "assistant")
+                .unwrap();
+            assert_eq!(last_assistant.text, "The living room [interrupted]");
+            assert_eq!(hub.assistant_state, AssistantState::Listening);
+        }
+        assert!(state.continuous_voice.lock().await.last_cursor.is_none());
+        assert!(
+            state
+                .continuous_voice
+                .lock()
+                .await
+                .last_barge_in_suspect_ts
+                .is_none()
+        );
+        match ws_rx.try_recv().unwrap() {
+            WsMessage::FloorState {
+                floor_state,
+                assistant_state,
+                topic_epoch,
+                active_turn_id,
+                ..
+            } => {
+                assert_eq!(floor_state, FloorState::Listening);
+                assert_eq!(assistant_state, AssistantState::Listening);
+                assert_eq!(topic_epoch, 1);
+                assert_eq!(active_turn_id.as_deref(), Some("turn_001"));
+            }
+            other => panic!("expected WsMessage::FloorState, got {other:?}"),
+        }
+
+        // 3. reasoner_update returns "discarded" on stale epoch.
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "reasoner_update",
+                "job_id": "job_old",
+                "topic_epoch": 0,
+                "summary": "stale result",
+                "facts": ["old"],
+                "timestamp": 104.0
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["kind"], "reasoner_update");
+        assert_eq!(body["decision"], "discarded");
+        assert_eq!(body["floor_state"], "listening");
+
+        // 4. reasoner_update returns "queued" in listening and speaking.
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "reasoner_update",
+                "job_id": "job_listen",
+                "topic_epoch": 1,
+                "summary": "ready during listen",
+                "facts": ["fact1"],
+                "timestamp": 104.5
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["decision"], "queued");
+        assert_eq!(body["floor_state"], "listening");
+
+        {
+            let mut rt = state.continuous_voice.lock().await;
+            rt.fsm.transition(&FloorEvent::EndOfTurn, 105.0, None).unwrap();
+            rt.fsm.transition(&FloorEvent::FirstTtsChunk, 105.5, None).unwrap();
+        }
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "reasoner_update",
+                "job_id": "job_speak",
+                "topic_epoch": 1,
+                "summary": "ready during speak",
+                "facts": ["fact2"],
+                "timestamp": 106.0
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["decision"], "queued");
+        assert_eq!(body["floor_state"], "speaking");
+
+        // 5. reasoner_update returns "speak_now" in active_window and transitions to thinking.
+        {
+            let mut rt = state.continuous_voice.lock().await;
+            rt.fsm.transition(&FloorEvent::PlaybackFinished, 107.0, None).unwrap();
+        }
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "reasoner_update",
+                "job_id": "job_now",
+                "topic_epoch": 1,
+                "summary": "answer ready",
+                "facts": ["fact3"],
+                "timestamp": 108.0
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["decision"], "speak_now");
+        assert_eq!(body["floor_state"], "thinking");
+        assert_eq!(body["assistant_state"], "processing");
+
+        // 6. window_timeout transitions active_window -> dormant.
+        {
+            let mut rt = state.continuous_voice.lock().await;
+            rt.fsm.transition(&FloorEvent::FirstTtsChunk, 108.5, None).unwrap();
+            rt.fsm.transition(&FloorEvent::PlaybackFinished, 109.0, None).unwrap();
+        }
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "window_timeout",
+                "timestamp": 122.0,
+                "turn_id": null
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["kind"], "window_timeout");
+        assert!(body["decision"].is_null());
+        assert_eq!(body["floor_state"], "dormant");
+        assert_eq!(body["assistant_state"], "idle");
+        assert_eq!(state.hub.read().await.assistant_state, AssistantState::Idle);
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn voice_event_no_reply_preserves_active_window_and_interrupted_text_truncates() {
+        use deck_core::{FloorEvent, FloorState};
+
+        let (state, app) = test_state_and_app();
+        state
+            .push_turn("assistant", "Full original answer text.".into(), "harness")
+            .await;
+
+        // Put FSM in active_window with a deadline and followup_until_unix set.
+        let deadline = unix_now_f64() + 12.0;
+        let followup = unix_now() + 12;
+        {
+            let mut rt = state.continuous_voice.lock().await;
+            rt.fsm.state = FloorState::ActiveWindow;
+            rt.fsm.active_window_deadline = Some(deadline);
+            state.hub.write().await.followup_until_unix = Some(followup);
+        }
+
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/event",
+            json!({
+                "event": "finish",
+                "no_reply": true,
+                "floor_state": "active_window"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["assistant_state"], "idle");
+        {
+            let rt = state.continuous_voice.lock().await;
+            assert_eq!(rt.fsm.state, FloorState::ActiveWindow);
+            assert_eq!(rt.fsm.active_window_deadline, Some(deadline));
+        }
+        assert_eq!(state.hub.read().await.followup_until_unix, Some(followup));
+
+        // Transition to speaking and send barge_in with interrupted_text.
+        {
+            let mut rt = state.continuous_voice.lock().await;
+            rt.fsm.transition(&FloorEvent::SpeechOnset, unix_now_f64(), None).unwrap();
+            rt.fsm.transition(&FloorEvent::EndOfTurn, unix_now_f64(), None).unwrap();
+            rt.fsm.transition(&FloorEvent::FirstTtsChunk, unix_now_f64(), None).unwrap();
+        }
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/event",
+            json!({
+                "event": "barge_in",
+                "interrupted_text": "Full original"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["ok"], true);
+        assert_eq!(state.continuous_voice.lock().await.fsm.state, FloorState::Listening);
+        {
+            let hub = state.hub.read().await;
+            let last_assistant = hub
+                .conversation
+                .iter()
+                .rev()
+                .find(|t| t.role == "assistant")
+                .unwrap();
+            assert_eq!(last_assistant.text, "Full original [interrupted]");
+        }
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn ws_initial_sync_includes_floor_state_after_audio_settings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (state, app) = test_state_and_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp_buf.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.unwrap();
+            resp_buf.push(byte[0]);
+        }
+
+        let msg1 = read_ws_text_frame(&mut stream).await;
+        let msg2 = read_ws_text_frame(&mut stream).await;
+        let msg3 = read_ws_text_frame(&mut stream).await;
+        let msg4 = read_ws_text_frame(&mut stream).await;
+        assert_eq!(msg1["type"], "snapshot");
+        assert_eq!(msg2["type"], "vad_config");
+        assert_eq!(msg3["type"], "audio_settings");
+        assert_eq!(msg4["type"], "floor_state");
+        assert_eq!(msg4["floor_state"], "dormant");
+        assert_eq!(msg4["assistant_state"], "idle");
+        assert_eq!(msg4["topic_epoch"], 0);
+
+        drop(stream);
+        server.abort();
+        let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 }

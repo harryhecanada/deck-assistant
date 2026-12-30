@@ -7,17 +7,19 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use deck_audio_in::{ChimeKind, ChimePlayer};
 use deck_core::{
     extract_emotion_tag, is_safe_avatar_id, resolve_audio_params, Alarm, AppConfig,
-    AssistantState, AudioSettings, AudioSettingsPatch, ConversationTurn, DeviceState, HarnessKind,
-    ResolvedAudioParams, SmartDomain, SmartEntity, Timer, TimerStatus, TrainingConfig,
+    ArbiterDecision, AssistantState, AudioSettings, AudioSettingsPatch, ControlFrame,
+    ConversationTurn, CursorSnapshot, DeviceState, FloorArbiter, FloorControlStateMachine,
+    FloorEvent, FloorState, HarnessKind, ReasonerUpdateData, ResolvedAudioParams,
+    SharedBeliefState, SmartDomain, SmartEntity, Timer, TimerStatus, TrainingConfig,
     TrainingStatus, TtsConfig, UiSnapshot, VadSensitivityParams, API_VERSION,
 };
 use deck_harness::AgentHarness;
 use deck_session::detect_current_session;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 
 use crate::hardware;
 
@@ -64,6 +66,57 @@ pub enum WsMessage {
         settings: AudioSettings,
         params: ResolvedAudioParams,
     },
+    FloorState {
+        floor_state: FloorState,
+        assistant_state: AssistantState,
+        topic_epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_window_deadline: Option<f64>,
+    },
+}
+
+#[derive(Default)]
+pub struct ContinuousVoiceRuntime {
+    pub fsm: FloorControlStateMachine,
+    pub belief: SharedBeliefState,
+    pub last_cursor: Option<CursorSnapshot>,
+    pub last_barge_in_suspect_ts: Option<f64>,
+}
+
+impl ContinuousVoiceRuntime {
+    fn floor_state_ws_message(&self) -> WsMessage {
+        WsMessage::FloorState {
+            floor_state: self.fsm.state,
+            assistant_state: self.fsm.state.to_assistant_state(),
+            topic_epoch: self.fsm.topic_epoch,
+            active_turn_id: self.fsm.active_turn_id.clone(),
+            active_window_deadline: self.fsm.active_window_deadline,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ControlFrameResult {
+    pub ok: bool,
+    pub kind: &'static str,
+    pub decision: Option<ArbiterDecision>,
+    pub floor_state: FloorState,
+    pub assistant_state: AssistantState,
+    pub topic_epoch: u64,
+    pub active_turn_id: Option<String>,
+}
+
+fn update_last_assistant_turn(hub: &mut HubState, text: String) {
+    if let Some(turn) = hub
+        .conversation
+        .iter_mut()
+        .rev()
+        .find(|t| t.role == "assistant")
+    {
+        turn.text = text;
+    }
 }
 
 pub struct HubState {
@@ -236,6 +289,8 @@ pub struct AppState {
     pub tts_gen: AtomicU64,
     pub tts_cancel: Notify,
     pub screen_power: Arc<hardware::ScreenPowerManager>,
+    pub continuous_voice: Mutex<ContinuousVoiceRuntime>,
+    pub control_tx: mpsc::UnboundedSender<ControlFrame>,
 }
 
 impl AppState {
@@ -245,6 +300,7 @@ impl AppState {
         hardware_enabled: bool,
     ) -> Arc<Self> {
         let (ws_tx, _) = broadcast::channel(128);
+        let (control_tx, _control_rx) = mpsc::unbounded_channel();
         let ha_url = cfg
             .home_assistant
             .url
@@ -354,6 +410,8 @@ impl AppState {
             tts_gen: AtomicU64::new(0),
             tts_cancel: Notify::new(),
             screen_power,
+            continuous_voice: Mutex::new(ContinuousVoiceRuntime::default()),
+            control_tx,
         })
     }
 
@@ -607,6 +665,283 @@ impl AppState {
             })
             .await;
         (params.vad.sensitivity_pct, params.vad)
+    }
+
+    pub async fn floor_state_ws_message(&self) -> WsMessage {
+        let rt = self.continuous_voice.lock().await;
+        rt.floor_state_ws_message()
+    }
+
+    pub async fn floor_snapshot(&self) -> Value {
+        let rt = self.continuous_voice.lock().await;
+        json!({
+            "floor_state": rt.fsm.state,
+            "assistant_state": rt.fsm.state.to_assistant_state(),
+            "topic_epoch": rt.fsm.topic_epoch,
+            "active_turn_id": rt.fsm.active_turn_id,
+            "active_window_secs": rt.fsm.active_window_secs,
+            "active_window_deadline": rt.fsm.active_window_deadline,
+            "last_dormant_at": rt.fsm.last_dormant_at,
+            "belief_state": rt.belief,
+        })
+    }
+
+    pub async fn apply_control_frame(&self, frame: ControlFrame) -> ControlFrameResult {
+        if !self.control_tx.is_closed() {
+            let _ = self.control_tx.send(frame.clone());
+        }
+        let (result, ws_msg) = {
+            let mut rt = self.continuous_voice.lock().await;
+            let follow_up_secs = self.hub.read().await.audio_settings.follow_up_window_secs as f64;
+            rt.fsm.active_window_secs = follow_up_secs;
+            let prev_state = rt.fsm.state;
+
+            let (kind, decision, should_broadcast) = match frame {
+                ControlFrame::BargeInSuspect {
+                    timestamp,
+                    rms,
+                    turn_id,
+                } => {
+                    rt.last_barge_in_suspect_ts = Some(timestamp);
+                    tracing::debug!(
+                        timestamp,
+                        rms,
+                        turn_id = ?turn_id,
+                        "barge-in suspect recorded"
+                    );
+                    ("barge_in_suspect", None, false)
+                }
+                ControlFrame::PlaybackCursor {
+                    timestamp,
+                    turn_id,
+                    played_chars,
+                    total_chars,
+                    text_prefix,
+                } => {
+                    rt.last_cursor = Some(CursorSnapshot {
+                        timestamp,
+                        turn_id,
+                        played_chars,
+                        total_chars,
+                        text_prefix,
+                    });
+                    ("playback_cursor", None, false)
+                }
+                ControlFrame::CancelGeneration {
+                    timestamp,
+                    reason,
+                    turn_id,
+                } => {
+                    if rt.fsm.state == FloorState::Speaking {
+                        let _ = rt
+                            .fsm
+                            .transition(&FloorEvent::BargeInConfirmed, timestamp, turn_id);
+                    } else if matches!(
+                        rt.fsm.state,
+                        FloorState::Listening | FloorState::Thinking | FloorState::ActiveWindow
+                    ) {
+                        let _ = rt
+                            .fsm
+                            .transition(&FloorEvent::CancelToDormant, timestamp, turn_id);
+                    }
+
+                    let truncated = rt.last_cursor.take().and_then(|cursor| {
+                        let trimmed = cursor.text_prefix.trim();
+                        (!trimmed.is_empty()).then(|| format!("{trimmed} [interrupted]"))
+                    });
+                    rt.last_barge_in_suspect_ts = None;
+                    rt.belief.active_turn_id = rt.fsm.active_turn_id.clone();
+
+                    if truncated.is_some() || rt.fsm.state != prev_state {
+                        let mut hub = self.hub.write().await;
+                        if let Some(text) = truncated {
+                            update_last_assistant_turn(&mut hub, text);
+                        }
+                        if rt.fsm.state != prev_state {
+                            hub.assistant_state = rt.fsm.state.to_assistant_state();
+                        }
+                    }
+
+                    tracing::info!(
+                        timestamp,
+                        reason = %reason,
+                        prev_state = ?prev_state,
+                        next_state = ?rt.fsm.state,
+                        "control frame cancel_generation applied"
+                    );
+                    ("cancel_generation", None, true)
+                }
+                ControlFrame::ReasonerUpdate {
+                    job_id,
+                    topic_epoch,
+                    summary,
+                    facts,
+                    timestamp,
+                } => {
+                    rt.fsm.topic_epoch = rt.fsm.topic_epoch.max(rt.belief.topic_epoch);
+                    let now = if timestamp.is_finite() && timestamp > 0.0 {
+                        timestamp
+                    } else {
+                        unix_now_f64()
+                    };
+                    let data = ReasonerUpdateData {
+                        job_id,
+                        topic_epoch,
+                        summary,
+                        facts,
+                        timestamp,
+                    };
+                    let rt_mut = &mut *rt;
+                    let decision = FloorArbiter::decide_on_reasoner_update(
+                        &rt_mut.fsm,
+                        &mut rt_mut.belief,
+                        &data,
+                        now,
+                    );
+                    if decision == ArbiterDecision::SpeakNow
+                        && rt.fsm.state == FloorState::ActiveWindow
+                    {
+                        let _ = rt.fsm.transition(&FloorEvent::ReasonerReady, now, None);
+                        rt.belief.active_turn_id = rt.fsm.active_turn_id.clone();
+                    }
+                    let changed = rt.fsm.state != prev_state;
+                    if changed {
+                        let mut hub = self.hub.write().await;
+                        hub.assistant_state = rt.fsm.state.to_assistant_state();
+                    }
+                    ("reasoner_update", Some(decision), changed)
+                }
+                ControlFrame::WindowTimeout {
+                    timestamp,
+                    turn_id: _,
+                } => {
+                    if rt.fsm.state == FloorState::ActiveWindow {
+                        let _ = rt.fsm.transition(&FloorEvent::WindowTimeout, timestamp, None);
+                    }
+                    rt.last_cursor = None;
+                    rt.last_barge_in_suspect_ts = None;
+                    rt.belief.active_turn_id = rt.fsm.active_turn_id.clone();
+                    if rt.fsm.state != prev_state {
+                        let mut hub = self.hub.write().await;
+                        hub.assistant_state = rt.fsm.state.to_assistant_state();
+                    }
+                    ("window_timeout", None, true)
+                }
+            };
+
+            let result = ControlFrameResult {
+                ok: true,
+                kind,
+                decision,
+                floor_state: rt.fsm.state,
+                assistant_state: rt.fsm.state.to_assistant_state(),
+                topic_epoch: rt.fsm.topic_epoch,
+                active_turn_id: rt.fsm.active_turn_id.clone(),
+            };
+            let ws_msg = should_broadcast.then(|| rt.floor_state_ws_message());
+            (result, ws_msg)
+        };
+
+        if let Some(msg) = ws_msg {
+            let _ = self.ws_tx.send(msg);
+        }
+        result
+    }
+
+    pub async fn sync_floor_from_voice_event(
+        &self,
+        event: &str,
+        no_reply: bool,
+        interrupted_text: Option<&str>,
+    ) {
+        let now = unix_now_f64();
+        let floor_msg = {
+            let mut rt = self.continuous_voice.lock().await;
+            let state_before = rt.fsm.state;
+            match event {
+                "wake" => match state_before {
+                    FloorState::Dormant => {
+                        let _ = rt.fsm.transition(&FloorEvent::Wake, now, None);
+                    }
+                    FloorState::ActiveWindow => {
+                        let _ = rt.fsm.transition(&FloorEvent::SpeechOnset, now, None);
+                    }
+                    _ => {}
+                },
+                "speech_start" => match state_before {
+                    FloorState::Dormant => {
+                        let _ = rt.fsm.transition(&FloorEvent::Wake, now, None);
+                    }
+                    FloorState::ActiveWindow => {
+                        let _ = rt.fsm.transition(&FloorEvent::SpeechOnset, now, None);
+                    }
+                    FloorState::Speaking => {
+                        let _ = rt
+                            .fsm
+                            .transition(&FloorEvent::BargeInConfirmed, now, None);
+                    }
+                    _ => {}
+                },
+                "speech_end" => {
+                    let _ = rt.fsm.transition(&FloorEvent::EndOfTurn, now, None);
+                }
+                "speak_start" => {
+                    let _ = rt.fsm.transition(&FloorEvent::FirstTtsChunk, now, None);
+                }
+                "speak_end" => {
+                    let _ = rt
+                        .fsm
+                        .transition(&FloorEvent::PlaybackFinished, now, None);
+                }
+                "barge_in" => {
+                    if let Some(raw) = interrupted_text {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            let formatted = if trimmed.ends_with("[interrupted]") {
+                                trimmed.to_string()
+                            } else {
+                                format!("{trimmed} [interrupted]")
+                            };
+                            let mut hub = self.hub.write().await;
+                            update_last_assistant_turn(&mut hub, formatted);
+                        }
+                    }
+                    if state_before == FloorState::Speaking {
+                        let _ = rt
+                            .fsm
+                            .transition(&FloorEvent::BargeInConfirmed, now, None);
+                    }
+                }
+                "finish" | "idle" => {
+                    if no_reply {
+                        if state_before != FloorState::ActiveWindow {
+                            let _ = rt
+                                .fsm
+                                .transition(&FloorEvent::CancelToActiveWindow, now, None);
+                        }
+                    } else if state_before == FloorState::Speaking {
+                        let _ = rt
+                            .fsm
+                            .transition(&FloorEvent::PlaybackFinished, now, None);
+                    } else if matches!(state_before, FloorState::Listening | FloorState::Thinking) {
+                        let _ = rt.fsm.transition(
+                            &FloorEvent::EmptyTurn {
+                                from_follow_up: false,
+                            },
+                            now,
+                            None,
+                        );
+                    }
+                }
+                "cancel" => {
+                    let _ = rt.fsm.transition(&FloorEvent::CancelToDormant, now, None);
+                }
+                _ => {}
+            }
+            rt.belief.active_turn_id = rt.fsm.active_turn_id.clone();
+            rt.floor_state_ws_message()
+        };
+        let _ = self.ws_tx.send(floor_msg);
     }
 
     pub async fn push_turn(&self, role: &str, text: String, source: &str) -> u64 {
