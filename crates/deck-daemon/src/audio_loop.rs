@@ -73,7 +73,7 @@ pub fn spawn_audio_listener(state: Arc<AppState>, cfg: AppConfig) {
                     let energy: f32 = slice.iter().map(|s| s * s).sum();
                     let rms = (energy / n.max(1) as f32).sqrt().max(1e-7);
                     let rms_db = 20.0 * rms.log10();
-                    let level = ((rms_db + 60.0) / 55.0).clamp(0.0, 1.0);
+                    let level = ((rms_db + 75.0) / 45.0).clamp(0.0, 1.0);
 
                     let health_str = match health {
                         StreamHealth::Healthy => "healthy",
