@@ -28,11 +28,10 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
-use crate::commands;
 use crate::hardware;
 use crate::smarthome;
 use crate::state::{
-    save_persisted_active_avatar, split_into_clauses, unix_now, unix_now_f64, AppState, WsMessage,
+    save_persisted_active_avatar, unix_now, unix_now_f64, AppState, WsMessage,
 };
 use crate::tts_cache;
 
@@ -508,32 +507,6 @@ async fn post_voice_prompt(
 
     state.push_turn("user", text.clone(), "voice").await;
 
-    if let Some(reply) = commands::try_handle_local_command(&state, &text).await {
-        let (emotion, clean_reply) = extract_emotion_tag(&reply);
-        {
-            let mut hub = state.hub.write().await;
-            hub.followup_until_unix = Some(unix_now() + 8);
-            hub.avatar_emotion = emotion.unwrap_or_else(|| "neutral".into());
-        }
-        if !clean_reply.trim().is_empty() {
-            state.push_turn("assistant", clean_reply.clone(), "local").await;
-        }
-        state.play_chime(ChimeKind::Done);
-        state.speak_text(clean_reply.clone()).await;
-        let snap = state.snapshot().await;
-        let _ = state.ws_tx.send(WsMessage::Snapshot {
-            snapshot: snap.clone(),
-        });
-        return (
-            StatusCode::OK,
-            Json(json!({
-                "handled_locally": true,
-                "reply": clean_reply,
-                "snapshot": snap,
-            })),
-        );
-    }
-
     {
         let mut hub = state.hub.write().await;
         hub.followup_until_unix = None;
@@ -602,19 +575,7 @@ async fn post_voice_prompt(
                                 }
                             }
                             HarnessEvent::ToolCall { name, args } => {
-                                if let Some(pending) = stripper.finish() {
-                                    reply.push_str(&pending);
-                                    let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
-                                        turn_id,
-                                        delta: pending,
-                                    });
-                                }
-                                let snippet = format!("[tool:{name} {args}]");
-                                reply.push_str(&snippet);
-                                let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
-                                    turn_id,
-                                    delta: snippet,
-                                });
+                                tracing::info!(tool = %name, args = %args, "harness tool call");
                             }
                             HarnessEvent::Done => {
                                 if let Some(pending) = stripper.finish() {
@@ -1033,56 +994,6 @@ async fn post_voice_turn(
 
     state.push_turn("user", text.clone(), &source).await;
 
-    if let Some(reply) = commands::try_handle_local_command(&state, &text).await {
-        let (emotion_opt, clean_reply) = extract_emotion_tag(&reply);
-        let emotion = emotion_opt.unwrap_or_else(|| "neutral".into());
-        {
-            let mut hub = state.hub.write().await;
-            hub.followup_until_unix = Some(unix_now() + 8);
-            hub.avatar_emotion = emotion.clone();
-        }
-        let saved_id = if clean_reply.trim().is_empty() {
-            0
-        } else {
-            state
-                .push_turn("assistant", clean_reply.clone(), "local")
-                .await
-        };
-        if speak_via_daemon {
-            state.play_chime(ChimeKind::Done);
-            state.speak_text(clean_reply.clone()).await;
-        }
-        state.broadcast_snapshot().await;
-
-        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
-        let _ = tx
-            .send(Ok(sse_json("emotion", json!({ "emotion": emotion }))))
-            .await;
-        for (idx, clause) in split_into_clauses(&clean_reply).into_iter().enumerate() {
-            let _ = tx
-                .send(Ok(sse_json(
-                    "clause",
-                    json!({ "clause": clause, "index": idx }),
-                )))
-                .await;
-        }
-        let _ = tx
-            .send(Ok(sse_json(
-                "done",
-                json!({
-                    "turn_id": saved_id,
-                    "handled_locally": true,
-                    "emotion": emotion,
-                    "reply": clean_reply,
-                }),
-            )))
-            .await;
-
-        return Sse::new(GuardedSseStream { rx, _guard: None })
-            .keep_alive(KeepAlive::default())
-            .into_response();
-    }
-
     let (turn_id, already_ducked) = {
         let mut hub = state.hub.write().await;
         hub.followup_until_unix = None;
@@ -1163,25 +1074,12 @@ async fn post_voice_turn(
                         }
                     }
                     HarnessEvent::ToolCall { name, args } => {
-                        if let Some(pending) = stripper.finish() {
-                            reply.push_str(&pending);
-                            for (idx, clause) in splitter.push(&pending) {
-                                let _ = tx
-                                    .send(Ok(sse_json(
-                                        "clause",
-                                        json!({ "clause": clause, "index": idx }),
-                                    )))
-                                    .await;
-                            }
-                        }
-                        let snippet = format!("[tool:{name} {args}]");
-                        reply.push_str(&snippet);
-                        let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
-                            turn_id,
-                            delta: snippet.clone(),
-                        });
+                        tracing::info!(tool = %name, args = %args, "voice turn tool call");
                         let _ = tx
-                            .send(Ok(sse_json("delta", json!({ "delta": snippet }))))
+                            .send(Ok(sse_json(
+                                "tool",
+                                json!({ "name": name, "args": args }),
+                            )))
                             .await;
                     }
                     HarnessEvent::Done => {
@@ -2693,43 +2591,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_prompt_local_fast_path_and_harness_delegation() {
+    async fn voice_prompt_routes_all_turns_to_harness() {
         let app = test_app();
 
-        let local_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/voice/prompt")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"text":"set a 2 minute timer"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(local_resp.status(), StatusCode::OK);
-        let local_body = json_body(local_resp).await;
-        assert_eq!(local_body["handled_locally"], true);
-        let timers = local_body["snapshot"]["timers"].as_array().unwrap();
-        assert_eq!(timers.len(), 1);
-        assert_eq!(timers[0]["duration_secs"], 120);
-
-        let harness_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/voice/prompt")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"text":"hello assistant harness"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(harness_resp.status(), StatusCode::OK);
-        let harness_body = json_body(harness_resp).await;
-        assert_eq!(harness_body["handled_locally"], false);
-        assert_eq!(harness_body["reply"], "hello assistant harness");
+        for text in ["set a 2 minute timer", "hello assistant harness"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/voice/prompt")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "text": text }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = json_body(resp).await;
+            assert_eq!(body["handled_locally"], false);
+            assert_eq!(body["reply"], text);
+        }
     }
 
     #[tokio::test]
@@ -3098,7 +2980,7 @@ mod tests {
         let local_body = json_body(local_resp).await;
         let local_until = local_body["snapshot"]["followup_until_unix"]
             .as_u64()
-            .expect("followup_until_unix should be set after local command");
+            .expect("followup_until_unix should be set after harness reply");
         assert!(local_until >= unix_now());
 
         let harness_resp = app
@@ -3778,80 +3660,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_turn_sse_streams_local_fast_path_and_chunked_harness() {
+    async fn voice_turn_sse_routes_all_turns_to_harness_and_streams_clauses() {
         let mut cfg = AppConfig::default();
         cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
         let mut state = AppState::new(&cfg, Box::new(ChunkedMockHarness), false);
         Arc::get_mut(&mut state).unwrap().ui_state_path = None;
         let app = build_router(state);
 
-        // 1. Local fast path (ZH volume)
-        let local_resp = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/voice/turn")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"text":"音量调到五十"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(local_resp.status(), StatusCode::OK);
-        assert!(local_resp
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("text/event-stream"));
-        let local_body = String::from_utf8(
-            axum::body::to_bytes(local_resp.into_body(), 1024 * 1024)
+        // Even phrase-like inputs route straight to the harness (no local regex interception).
+        for text in ["音量调到五十", "跟我聊聊天"] {
+            let stream_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/voice/turn")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "text": text }).to_string()))
+                        .unwrap(),
+                )
                 .await
+                .unwrap();
+            assert_eq!(stream_resp.status(), StatusCode::OK);
+            assert!(stream_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
                 .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(local_body.contains("event: emotion"), "{local_body}");
-        assert!(local_body.contains("event: clause"), "{local_body}");
-        assert!(local_body.contains("\"handled_locally\":true"), "{local_body}");
-        assert!(local_body.contains("50%"), "{local_body}");
-
-        // 2. Chunked harness SSE streaming emits emotion, deltas, incremental clauses, and done
-        let stream_resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/voice/turn")
-                    .header("content-type", "application/json")
-                    .body(Body::from(r#"{"text":"跟我聊聊天"}"#))
-                    .unwrap(),
+                .to_str()
+                .unwrap()
+                .contains("text/event-stream"));
+            let stream_body = String::from_utf8(
+                axum::body::to_bytes(stream_resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap()
+                    .to_vec(),
             )
-            .await
             .unwrap();
-        assert_eq!(stream_resp.status(), StatusCode::OK);
-        let stream_body = String::from_utf8(
-            axum::body::to_bytes(stream_resp.into_body(), 1024 * 1024)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(stream_body.contains("\"emotion\":\"happy\""), "{stream_body}");
-        assert!(stream_body.contains("\"clause\":\"你好！\""), "{stream_body}");
-        assert!(
-            stream_body.contains("\"clause\":\"今天天气很不错。\""),
-            "{stream_body}"
-        );
-        assert!(
-            stream_body.contains("\"handled_locally\":false"),
-            "{stream_body}"
-        );
-        assert!(
-            stream_body.contains("\"reply\":\"你好！今天天气很不错。\""),
-            "{stream_body}"
-        );
+            assert!(stream_body.contains("\"emotion\":\"happy\""), "{stream_body}");
+            assert!(stream_body.contains("\"clause\":\"你好！\""), "{stream_body}");
+            assert!(
+                stream_body.contains("\"clause\":\"今天天气很不错。\""),
+                "{stream_body}"
+            );
+            assert!(
+                stream_body.contains("\"handled_locally\":false"),
+                "{stream_body}"
+            );
+            assert!(
+                stream_body.contains("\"reply\":\"你好！今天天气很不错。\""),
+                "{stream_body}"
+            );
+        }
     }
 
     #[tokio::test]

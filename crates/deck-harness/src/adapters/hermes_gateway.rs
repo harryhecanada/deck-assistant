@@ -1,5 +1,6 @@
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use deck_core::HarnessConfig;
@@ -22,19 +23,28 @@ const DEFAULT_SESSION_IDLE_SECS: u64 = 900;
 const GATEWAY_SUBPROTOCOL: &str = "hermes-gateway-v1";
 const TICKET_SUBPROTOCOL_PREFIX: &str = "hermes-gateway-ticket.";
 
+static INPUT_SEQ: AtomicU64 = AtomicU64::new(1);
+
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Debug, Clone)]
 struct HandshakeInfo {
     ws_url: String,
     profile_id: String,
+    profile_label: String,
     ticket: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSession {
+    session_id: String,
+    last_used: Instant,
 }
 
 pub struct HermesGatewayHarness {
     socket_path: PathBuf,
     session_idle_timeout: Duration,
-    cached_session: Mutex<Option<(String, Instant)>>,
+    cached_session: Mutex<Option<CachedSession>>,
 }
 
 impl HermesGatewayHarness {
@@ -89,6 +99,46 @@ impl HermesGatewayHarness {
         })
     }
 
+    pub fn build_session_create_params(profile_label: &str, title: Option<&str>) -> Value {
+        let mut params = json!({
+            "profile": profile_label,
+            "source": "cli",
+            "follow_profile_config": true,
+        });
+        if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+            params
+                .as_object_mut()
+                .expect("object")
+                .insert("title".into(), json!(t));
+        }
+        params
+    }
+
+    pub fn build_prompt_submit_params(
+        profile_label: &str,
+        req: &TurnRequest,
+        input_id: &str,
+    ) -> Value {
+        json!({
+            "profile": profile_label,
+            "session_id": req.session_id,
+            "input_id": input_id,
+            "text": req.prompt,
+            "surface": "voice-live",
+            "voice_turn": req.voice_turn,
+            "interrupted": req.interrupted,
+        })
+    }
+
+    fn next_input_id() -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("deck-{nanos:x}-{seq:x}")
+    }
+
     pub fn build_ws_url(api_origin: &str) -> Result<String, HarnessError> {
         let trimmed = api_origin.trim().trim_end_matches('/');
         let ws_origin = if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -110,25 +160,48 @@ impl HermesGatewayHarness {
         }
     }
 
-    pub fn parse_gateway_event(frame: &Value) -> Option<HarnessEvent> {
+    fn extract_event_fields<'a>(
+        frame: &'a Value,
+    ) -> Option<(&'a str, Option<&'a str>, Option<&'a Value>)> {
+        if frame.get("method").and_then(Value::as_str) == Some("event") {
+            let params = frame.get("params")?;
+            let event_name = params.get("type").or_else(|| params.get("event")).and_then(Value::as_str)?;
+            let session_id = params.get("session_id").and_then(Value::as_str);
+            let payload = params.get("payload").or_else(|| params.get("data"));
+            return Some((event_name, session_id, payload));
+        }
+
         let event_name = frame
             .get("event")
             .or_else(|| frame.get("type"))
             .and_then(Value::as_str)?;
-
+        let session_id = frame.get("session_id").and_then(Value::as_str);
         let payload = frame.get("data").or_else(|| frame.get("params"));
+        Some((event_name, session_id, payload))
+    }
+
+    pub fn parse_gateway_event(frame: &Value) -> Option<HarnessEvent> {
+        let (event_name, _session_id, payload) = Self::extract_event_fields(frame)?;
 
         match event_name {
             "message.delta" => {
                 let text = payload
-                    .and_then(|p| p.get("text").or_else(|| p.get("delta")))
+                    .and_then(|p| {
+                        p.get("text")
+                            .or_else(|| p.get("delta"))
+                            .or_else(|| p.get("content"))
+                    })
                     .and_then(Value::as_str)?;
                 Some(HarnessEvent::Delta(text.to_string()))
             }
             "message.complete" => Some(HarnessEvent::Done),
             "tool.start" => {
                 let name = payload
-                    .and_then(|p| p.get("name").or_else(|| p.get("tool")))
+                    .and_then(|p| {
+                        p.get("tool_name")
+                            .or_else(|| p.get("name"))
+                            .or_else(|| p.get("tool"))
+                    })
                     .and_then(Value::as_str)
                     .unwrap_or("unknown")
                     .to_string();
@@ -150,18 +223,91 @@ impl HermesGatewayHarness {
         }
     }
 
-    async fn control_handshake(&self) -> Result<HandshakeInfo, HarnessError> {
+    fn parse_gateway_event_for_session(
+        frame: &Value,
+        target_session_id: &str,
+        streamed_any_delta: &mut bool,
+    ) -> Vec<HarnessEvent> {
+        let Some((event_name, event_sid, payload)) = Self::extract_event_fields(frame) else {
+            return Vec::new();
+        };
+        if let Some(sid) = event_sid {
+            if sid != target_session_id {
+                return Vec::new();
+            }
+        }
+
+        match event_name {
+            "message.delta" => {
+                let Some(text) = payload
+                    .and_then(|p| {
+                        p.get("text")
+                            .or_else(|| p.get("delta"))
+                            .or_else(|| p.get("content"))
+                    })
+                    .and_then(Value::as_str)
+                else {
+                    return Vec::new();
+                };
+                if !text.is_empty() {
+                    *streamed_any_delta = true;
+                }
+                vec![HarnessEvent::Delta(text.to_string())]
+            }
+            "message.complete" => {
+                let status = payload
+                    .and_then(|p| p.get("status").or_else(|| p.get("outcome")))
+                    .and_then(Value::as_str);
+                if matches!(status, Some("error") | Some("failed")) {
+                    let msg = payload
+                        .and_then(|p| p.get("error").or_else(|| p.get("message")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("hermes gateway turn failed")
+                        .to_string();
+                    return vec![HarnessEvent::Error(msg)];
+                }
+                let mut out = Vec::new();
+                if !*streamed_any_delta {
+                    if let Some(text) = payload
+                        .and_then(|p| p.get("text").or_else(|| p.get("content")))
+                        .and_then(Value::as_str)
+                    {
+                        if !text.is_empty() {
+                            *streamed_any_delta = true;
+                            out.push(HarnessEvent::Delta(text.to_string()));
+                        }
+                    }
+                }
+                out.push(HarnessEvent::Done);
+                out
+            }
+            "tool.start" | "turn.error" => Self::parse_gateway_event(frame).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    async fn control_query(&self, request: Value) -> Result<Value, HarnessError> {
+        // Hermes control socket serves one JSON-RPC line per UnixStream connection.
         let stream = UnixStream::connect(&self.socket_path).await?;
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        let identify_line = format!("{}\n", Self::build_identify_request());
-        write_half.write_all(identify_line.as_bytes()).await?;
+        let payload = format!("{request}\n");
+        write_half.write_all(payload.as_bytes()).await?;
         write_half.flush().await?;
 
         let mut line = String::new();
         reader.read_line(&mut line).await?;
-        let identify_resp: Value = serde_json::from_str(line.trim())?;
+        if line.trim().is_empty() {
+            return Err(HarnessError::Protocol(
+                "control socket closed without response".into(),
+            ));
+        }
+        Ok(serde_json::from_str(line.trim())?)
+    }
+
+    async fn control_handshake(&self) -> Result<HandshakeInfo, HarnessError> {
+        let identify_resp = self.control_query(Self::build_identify_request()).await?;
         let identify_result = identify_resp
             .get("result")
             .ok_or_else(|| HarnessError::Protocol("identify response missing `result`".into()))?;
@@ -196,16 +342,16 @@ impl HermesGatewayHarness {
             })?
             .to_string();
 
-        let ticket_line = format!(
-            "{}\n",
-            Self::build_ticket_request(&profile_id, &instance_id)
-        );
-        write_half.write_all(ticket_line.as_bytes()).await?;
-        write_half.flush().await?;
+        let profile_label = identify_result
+            .get("profile")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("default")
+            .to_string();
 
-        line.clear();
-        reader.read_line(&mut line).await?;
-        let ticket_resp: Value = serde_json::from_str(line.trim())?;
+        let ticket_resp = self
+            .control_query(Self::build_ticket_request(&profile_id, &instance_id))
+            .await?;
         let ticket = ticket_resp
             .get("result")
             .and_then(|r| r.get("ticket"))
@@ -220,11 +366,12 @@ impl HermesGatewayHarness {
         Ok(HandshakeInfo {
             ws_url,
             profile_id,
+            profile_label,
             ticket,
         })
     }
 
-    async fn connect_ws(&self) -> Result<(WsStream, String), HarnessError> {
+    async fn connect_ws(&self) -> Result<(WsStream, HandshakeInfo), HarnessError> {
         let info = self.control_handshake().await?;
         let mut request = info
             .ws_url
@@ -236,8 +383,8 @@ impl HermesGatewayHarness {
             "{GATEWAY_SUBPROTOCOL}, {TICKET_SUBPROTOCOL_PREFIX}{}",
             info.ticket
         );
-        let header_value =
-            HeaderValue::from_str(&protocols).map_err(|err| HarnessError::WebSocket(err.to_string()))?;
+        let header_value = HeaderValue::from_str(&protocols)
+            .map_err(|err| HarnessError::WebSocket(err.to_string()))?;
         request
             .headers_mut()
             .insert("Sec-WebSocket-Protocol", header_value);
@@ -246,7 +393,7 @@ impl HermesGatewayHarness {
             .await
             .map_err(|err| HarnessError::WebSocket(err.to_string()))?;
 
-        Ok((ws, info.profile_id))
+        Ok((ws, info))
     }
 
     async fn rpc_call(
@@ -311,26 +458,42 @@ impl HermesGatewayHarness {
     async fn cached_or_create_session(&self) -> Result<String, HarnessError> {
         {
             let mut guard = self.cached_session.lock().await;
-            if let Some((sid, last_used)) = guard.as_ref() {
-                if last_used.elapsed() < self.session_idle_timeout {
-                    let reused = sid.clone();
-                    *guard = Some((reused.clone(), Instant::now()));
-                    return Ok(reused);
+            if let Some(entry) = guard.as_mut() {
+                if entry.last_used.elapsed() < self.session_idle_timeout {
+                    entry.last_used = Instant::now();
+                    return Ok(entry.session_id.clone());
                 }
             }
         }
 
+        self.create_and_cache_session().await
+    }
+
+    async fn create_and_cache_session(&self) -> Result<String, HarnessError> {
         let created = self
             .create_session(SessionCreateOpts {
                 title: None,
-                source: "deck-assistant".into(),
+                source: "cli".into(),
                 metadata: Default::default(),
             })
             .await?;
 
         let mut guard = self.cached_session.lock().await;
-        *guard = Some((created.session_id.clone(), Instant::now()));
+        *guard = Some(CachedSession {
+            session_id: created.session_id.clone(),
+            last_used: Instant::now(),
+        });
         Ok(created.session_id)
+    }
+
+    async fn clear_cached_session_if(&self, session_id: &str) {
+        let mut guard = self.cached_session.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|entry| entry.session_id == session_id)
+        {
+            *guard = None;
+        }
     }
 }
 
@@ -338,15 +501,33 @@ impl HermesGatewayHarness {
 impl AgentHarness for HermesGatewayHarness {
     async fn send_turn(&self, prompt: &str) -> Result<mpsc::Receiver<HarnessEvent>, HarnessError> {
         let session_id = self.cached_or_create_session().await?;
-        self.submit_turn(TurnRequest {
-            session_id,
+        let req = TurnRequest {
+            session_id: session_id.clone(),
             prompt: prompt.to_string(),
             intent: TurnIntent::Queue,
             voice_turn: true,
             interrupted: false,
             reasoning_effort: None,
-        })
-        .await
+        };
+        match self.submit_turn(req).await {
+            Ok(rx) => Ok(rx),
+            Err(HarnessError::Protocol(msg))
+                if msg.contains("not_found") || msg.contains("profile_mismatch") =>
+            {
+                self.clear_cached_session_if(&session_id).await;
+                let fresh_id = self.create_and_cache_session().await?;
+                self.submit_turn(TurnRequest {
+                    session_id: fresh_id,
+                    prompt: prompt.to_string(),
+                    intent: TurnIntent::Queue,
+                    voice_turn: true,
+                    interrupted: false,
+                    reasoning_effort: None,
+                })
+                .await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn capabilities(&self) -> HarnessCapabilities {
@@ -368,19 +549,8 @@ impl AgentHarness for HermesGatewayHarness {
 #[async_trait]
 impl SessionHarness for HermesGatewayHarness {
     async fn create_session(&self, opts: SessionCreateOpts) -> Result<SessionInfo, HarnessError> {
-        let (mut ws, profile_id) = self.connect_ws().await?;
-        let source = if opts.source.is_empty() {
-            "deck-assistant".to_string()
-        } else {
-            opts.source
-        };
-        let params = json!({
-            "profile": profile_id,
-            "title": opts.title,
-            "source": source,
-            "follow_profile_config": true,
-            "close_on_disconnect": false,
-        });
+        let (mut ws, info) = self.connect_ws().await?;
+        let params = Self::build_session_create_params(&info.profile_label, opts.title.as_deref());
         let result = Self::rpc_call(&mut ws, 1, "session.create", params).await?;
         let _ = ws.close(None).await;
         Self::parse_session_info(&result)
@@ -390,28 +560,38 @@ impl SessionHarness for HermesGatewayHarness {
         &self,
         req: TurnRequest,
     ) -> Result<mpsc::Receiver<HarnessEvent>, HarnessError> {
-        let (mut ws, profile_id) = self.connect_ws().await?;
-        let params = json!({
-            "profile": profile_id,
+        let (mut ws, info) = self.connect_ws().await?;
+        let resume_params = json!({
+            "profile": info.profile_label,
             "session_id": req.session_id,
-            "text": req.prompt,
-            "surface": "voice-live",
-            "voice_turn": req.voice_turn,
-            "interrupted": req.interrupted,
+            "omit_messages": true,
         });
-        let _ = Self::rpc_call(&mut ws, 1, "prompt.submit", params).await?;
+        let _ = Self::rpc_call(&mut ws, 1, "session.resume", resume_params).await?;
 
+        let input_id = Self::next_input_id();
+        let params = Self::build_prompt_submit_params(&info.profile_label, &req, &input_id);
+        let _ = Self::rpc_call(&mut ws, 2, "prompt.submit", params).await?;
+
+        let target_session_id = req.session_id;
+        let _profile_id = info.profile_id;
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
+            let mut streamed_any_delta = false;
             while let Some(msg) = ws.next().await {
                 match msg {
                     Ok(Message::Text(text)) => {
                         if let Ok(frame) = serde_json::from_str::<Value>(&text) {
-                            if let Some(ev) = Self::parse_gateway_event(&frame) {
+                            let events = Self::parse_gateway_event_for_session(
+                                &frame,
+                                &target_session_id,
+                                &mut streamed_any_delta,
+                            );
+                            for ev in events {
                                 let terminal =
                                     matches!(ev, HarnessEvent::Done | HarnessEvent::Error(_));
                                 if tx.send(ev).await.is_err() || terminal {
-                                    break;
+                                    let _ = ws.close(None).await;
+                                    return;
                                 }
                             }
                         }
@@ -433,20 +613,36 @@ impl SessionHarness for HermesGatewayHarness {
     }
 
     async fn interrupt(&self, session_id: &str) -> Result<(), HarnessError> {
-        let (mut ws, profile_id) = self.connect_ws().await?;
+        let (mut ws, info) = self.connect_ws().await?;
+        let resume_result = Self::rpc_call(
+            &mut ws,
+            1,
+            "session.resume",
+            json!({
+                "profile": info.profile_label,
+                "session_id": session_id,
+                "omit_messages": true,
+            }),
+        )
+        .await?;
+        let execution_generation = resume_result
+            .get("execution_generation")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let params = json!({
-            "profile": profile_id,
+            "profile": info.profile_label,
             "session_id": session_id,
+            "execution_generation": execution_generation,
         });
-        let _ = Self::rpc_call(&mut ws, 1, "session.interrupt", params).await?;
+        let _ = Self::rpc_call(&mut ws, 2, "session.interrupt", params).await?;
         let _ = ws.close(None).await;
         Ok(())
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionInfo>, HarnessError> {
-        let (mut ws, profile_id) = self.connect_ws().await?;
+        let (mut ws, info) = self.connect_ws().await?;
         let params = json!({
-            "profile": profile_id,
+            "profile": info.profile_label,
         });
         let result = Self::rpc_call(&mut ws, 1, "session.list", params).await?;
         let _ = ws.close(None).await;
@@ -460,20 +656,21 @@ impl SessionHarness for HermesGatewayHarness {
     }
 
     async fn close_session(&self, session_id: &str) -> Result<(), HarnessError> {
-        let (mut ws, profile_id) = self.connect_ws().await?;
+        let (mut ws, info) = self.connect_ws().await?;
         let params = json!({
-            "profile": profile_id,
+            "profile": info.profile_label,
             "session_id": session_id,
         });
-        let _ = Self::rpc_call(&mut ws, 1, "session.close", params).await?;
-        let _ = ws.close(None).await;
-
-        let mut guard = self.cached_session.lock().await;
-        if let Some((sid, _)) = guard.as_ref() {
-            if sid == session_id {
-                *guard = None;
+        match Self::rpc_call(&mut ws, 1, "session.close", params).await {
+            Ok(_) => {}
+            Err(HarnessError::Protocol(msg)) if msg.contains("unknown_method") || msg.contains("-32601") => {}
+            Err(err) => {
+                let _ = ws.close(None).await;
+                return Err(err);
             }
         }
+        let _ = ws.close(None).await;
+        self.clear_cached_session_if(session_id).await;
         Ok(())
     }
 }
@@ -509,6 +706,47 @@ mod tests {
     }
 
     #[test]
+    fn builds_session_create_and_prompt_submit_params() {
+        assert_eq!(
+            HermesGatewayHarness::build_session_create_params("default", None),
+            json!({
+                "profile": "default",
+                "source": "cli",
+                "follow_profile_config": true,
+            })
+        );
+        assert_eq!(
+            HermesGatewayHarness::build_session_create_params("default", Some("Voice")),
+            json!({
+                "profile": "default",
+                "title": "Voice",
+                "source": "cli",
+                "follow_profile_config": true,
+            })
+        );
+        let req = TurnRequest {
+            session_id: "sid-1".into(),
+            prompt: "hi".into(),
+            intent: TurnIntent::Queue,
+            voice_turn: true,
+            interrupted: false,
+            reasoning_effort: None,
+        };
+        assert_eq!(
+            HermesGatewayHarness::build_prompt_submit_params("default", &req, "input-1"),
+            json!({
+                "profile": "default",
+                "session_id": "sid-1",
+                "input_id": "input-1",
+                "text": "hi",
+                "surface": "voice-live",
+                "voice_turn": true,
+                "interrupted": false,
+            })
+        );
+    }
+
+    #[test]
     fn builds_ws_url_from_api_origin() {
         assert_eq!(
             HermesGatewayHarness::build_ws_url("http://127.0.0.1:8642").unwrap(),
@@ -526,7 +764,37 @@ mod tests {
     }
 
     #[test]
-    fn parses_gateway_event_frames() {
+    fn parses_hermes_v1_jsonrpc_and_legacy_event_frames() {
+        assert_eq!(
+            HermesGatewayHarness::parse_gateway_event(&json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.delta",
+                    "session_id": "sid-1",
+                    "payload": { "text": "你好" }
+                }
+            })),
+            Some(HarnessEvent::Delta("你好".into()))
+        );
+        assert_eq!(
+            HermesGatewayHarness::parse_gateway_event(&json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "tool.start",
+                    "session_id": "sid-1",
+                    "payload": {
+                        "tool_name": "mcp__deck_home_assistant__ha_search_entities",
+                        "args": { "domain": "light" }
+                    }
+                }
+            })),
+            Some(HarnessEvent::ToolCall {
+                name: "mcp__deck_home_assistant__ha_search_entities".into(),
+                args: json!({ "domain": "light" })
+            })
+        );
         assert_eq!(
             HermesGatewayHarness::parse_gateway_event(&json!({
                 "event": "message.delta",
@@ -540,16 +808,6 @@ mod tests {
                 "params": { "delta": " world" }
             })),
             Some(HarnessEvent::Delta(" world".into()))
-        );
-        assert_eq!(
-            HermesGatewayHarness::parse_gateway_event(&json!({
-                "event": "tool.start",
-                "data": { "name": "shell", "args": { "cmd": "ls" } }
-            })),
-            Some(HarnessEvent::ToolCall {
-                name: "shell".into(),
-                args: json!({ "cmd": "ls" })
-            })
         );
         assert_eq!(
             HermesGatewayHarness::parse_gateway_event(&json!({
@@ -570,5 +828,43 @@ mod tests {
             })),
             None
         );
+
+        let mut streamed = false;
+        // Ignores events from a different session
+        assert!(HermesGatewayHarness::parse_gateway_event_for_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.delta",
+                    "session_id": "other-sid",
+                    "payload": { "text": "ignore" }
+                }
+            }),
+            "sid-1",
+            &mut streamed,
+        )
+        .is_empty());
+        assert!(!streamed);
+
+        // Falls back to message.complete.payload.text if no deltas were streamed
+        let complete_events = HermesGatewayHarness::parse_gateway_event_for_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.complete",
+                    "session_id": "sid-1",
+                    "payload": { "text": "final text", "status": "complete" }
+                }
+            }),
+            "sid-1",
+            &mut streamed,
+        );
+        assert_eq!(
+            complete_events,
+            vec![HarnessEvent::Delta("final text".into()), HarnessEvent::Done]
+        );
+        assert!(streamed);
     }
 }

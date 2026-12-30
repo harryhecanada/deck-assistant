@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Pure-stdlib stdio MCP server for Home Assistant (Deck Assistant / Hermes).
+
+Reads `home_assistant.url` and `home_assistant.token` dynamically from
+`~/.config/deck-assistant/config.toml` (or `DECK_ASSISTANT_CONFIG`).
+Never logs or prints tokens.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import sys
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "deck-home-assistant", "version": "1.0.0"}
+DEFAULT_TIMEOUT_SECS = 10.0
+MAX_SEARCH_RESULTS = 80
+
+COMPACT_ATTR_KEYS = (
+    "brightness_pct",
+    "brightness",
+    "color_temp_kelvin",
+    "color_temp",
+    "temperature",
+    "current_temperature",
+    "temperature_unit",
+    "humidity",
+    "wind_speed",
+    "wind_speed_unit",
+    "hvac_action",
+    "unit_of_measurement",
+    "device_class",
+    "percentage",
+    "volume_level",
+    "media_title",
+    "media_artist",
+)
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "ha_search_entities",
+        "description": (
+            "Search Home Assistant entities by optional domain (e.g. light, switch, "
+            "climate, sensor, weather, media_player), case-insensitive query matching "
+            "entity_id or friendly_name, and optional exact state (e.g. on, off)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "domain": {
+                    "type": "string",
+                    "description": "Optional HA domain prefix, e.g. 'light', 'switch', 'climate'.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional substring to match entity_id or friendly_name.",
+                },
+                "state": {
+                    "type": "string",
+                    "description": "Optional exact state filter, e.g. 'on', 'off', 'unavailable'.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ha_get_state",
+        "description": "Get the current state and attributes of one Home Assistant entity.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "entity_id": {
+                    "type": "string",
+                    "description": "Full entity ID, e.g. 'light.living_room'.",
+                },
+            },
+            "required": ["entity_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ha_call_service",
+        "description": (
+            "Call a Home Assistant service (POST /api/services/{domain}/{service}). "
+            "Normalizes entity_id 'light.all' to 'all'."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "domain": {
+                    "type": "string",
+                    "description": "Service domain, e.g. 'light', 'switch', 'climate', 'scene'.",
+                },
+                "service": {
+                    "type": "string",
+                    "description": "Service name, e.g. 'turn_on', 'turn_off', 'toggle'.",
+                },
+                "entity_id": {
+                    "description": (
+                        "Optional target entity_id string (e.g. 'light.kitchen' or 'light.all' -> 'all') "
+                        "or list of entity_id strings."
+                    ),
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                },
+                "data": {
+                    "type": "object",
+                    "description": "Optional extra service payload fields (e.g. brightness_pct, temperature).",
+                },
+            },
+            "required": ["domain", "service"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ha_get_weather",
+        "description": (
+            "Get current weather from the first weather.* entity in Home Assistant "
+            "(condition, temperature, unit, humidity, wind)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def default_config_path() -> pathlib.Path:
+    env_path = os.environ.get("DECK_ASSISTANT_CONFIG", "").strip()
+    if env_path:
+        return pathlib.Path(env_path)
+    return pathlib.Path.home() / ".config" / "deck-assistant" / "config.toml"
+
+
+def load_ha_credentials(config_path: pathlib.Path | None = None) -> tuple[str, str]:
+    path = config_path or default_config_path()
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise RuntimeError(f"failed to read config {path}: {exc}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise RuntimeError(f"failed to parse config {path}: {exc}") from exc
+
+    ha = data.get("home_assistant")
+    if not isinstance(ha, dict):
+        raise RuntimeError("config missing [home_assistant] section")
+    url = str(ha.get("url") or "").strip().rstrip("/")
+    token = str(ha.get("token") or "").strip()
+    if not url or not token:
+        raise RuntimeError("home_assistant.url and home_assistant.token must be configured")
+    return url, token
+
+
+def normalize_entity_id(entity_id: Any) -> str | list[str] | None:
+    if entity_id is None:
+        return None
+    if isinstance(entity_id, str):
+        cleaned = entity_id.strip()
+        if not cleaned:
+            return None
+        if cleaned == "light.all":
+            return "all"
+        return cleaned
+    if isinstance(entity_id, list):
+        items = [str(item).strip() for item in entity_id if str(item).strip()]
+        if not items:
+            return None
+        if items == ["light.all"] or "light.all" in items:
+            return "all"
+        return items
+    raise ValueError("entity_id must be a string or list of strings")
+
+
+class HomeAssistantClient:
+    def __init__(
+        self,
+        config_path: pathlib.Path | None = None,
+        timeout: float = DEFAULT_TIMEOUT_SECS,
+    ) -> None:
+        self._config_path = config_path
+        self._timeout = timeout
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+    ) -> Any:
+        base_url, token = load_ha_credentials(self._config_path)
+        url = f"{base_url}{path}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        }
+        body: bytes | None = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(payload).encode("utf-8")
+
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            detail = exc.reason or f"HTTP {exc.code}"
+            raise RuntimeError(f"Home Assistant returned HTTP {exc.code}: {detail}") from None
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Home Assistant request failed: {exc.reason}") from None
+
+        if not raw.strip():
+            return {}
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Home Assistant returned invalid JSON: {exc}") from exc
+
+    def get_states(self) -> list[dict[str, Any]]:
+        data = self._request("GET", "/api/states")
+        if not isinstance(data, list):
+            raise RuntimeError("Home Assistant /api/states returned non-list payload")
+        return [item for item in data if isinstance(item, dict)]
+
+    def get_state(self, entity_id: str) -> dict[str, Any]:
+        cleaned = entity_id.strip()
+        if not cleaned:
+            raise ValueError("entity_id is required")
+        encoded = urllib.parse.quote(cleaned, safe="._-")
+        data = self._request("GET", f"/api/states/{encoded}")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Home Assistant returned unexpected state for {cleaned}")
+        return data
+
+    def call_service(
+        self,
+        domain: str,
+        service: str,
+        entity_id: Any = None,
+        data: dict[str, Any] | None = None,
+    ) -> Any:
+        dom = domain.strip()
+        svc = service.strip()
+        if not dom or not svc:
+            raise ValueError("domain and service are required")
+        if "/" in dom or "/" in svc:
+            raise ValueError("domain and service must not contain '/'")
+
+        payload: dict[str, Any] = {}
+        if data is not None:
+            if not isinstance(data, dict):
+                raise ValueError("data must be an object")
+            payload.update(data)
+
+        normalized = normalize_entity_id(entity_id)
+        if normalized is not None:
+            payload["entity_id"] = normalized
+        elif "entity_id" in payload:
+            norm_existing = normalize_entity_id(payload["entity_id"])
+            if norm_existing is None:
+                payload.pop("entity_id", None)
+            else:
+                payload["entity_id"] = norm_existing
+
+        path = (
+            f"/api/services/{urllib.parse.quote(dom, safe='_-')}"
+            f"/{urllib.parse.quote(svc, safe='_-')}"
+        )
+        return self._request("POST", path, payload)
+
+
+def compact_entity(item: dict[str, Any]) -> dict[str, Any]:
+    entity_id = str(item.get("entity_id") or "")
+    attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+    entry: dict[str, Any] = {
+        "entity_id": entity_id,
+        "friendly_name": attrs.get("friendly_name") or entity_id,
+        "state": item.get("state"),
+    }
+    compact_attrs: dict[str, Any] = {}
+    for key in COMPACT_ATTR_KEYS:
+        if key in attrs and attrs[key] is not None:
+            compact_attrs[key] = attrs[key]
+    if compact_attrs:
+        entry["attributes"] = compact_attrs
+    return entry
+
+
+def handle_tool_call(
+    client: HomeAssistantClient,
+    name: str,
+    arguments: dict[str, Any] | None,
+) -> tuple[bool, dict[str, Any]]:
+    args = arguments if isinstance(arguments, dict) else {}
+    try:
+        if name == "ha_search_entities":
+            domain = str(args.get("domain") or "").strip().lower().rstrip(".")
+            query = str(args.get("query") or "").strip().lower()
+            state_filter = str(args.get("state") or "").strip().lower()
+
+            matches: list[dict[str, Any]] = []
+            for item in client.get_states():
+                eid = str(item.get("entity_id") or "")
+                if domain and not eid.lower().startswith(f"{domain}."):
+                    continue
+                if state_filter and str(item.get("state") or "").lower() != state_filter:
+                    continue
+                attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+                fname = str(attrs.get("friendly_name") or "")
+                if query and query not in eid.lower() and query not in fname.lower():
+                    continue
+                matches.append(compact_entity(item))
+
+            total = len(matches)
+            result: dict[str, Any] = {
+                "count": total,
+                "entities": matches[:MAX_SEARCH_RESULTS],
+            }
+            if total > MAX_SEARCH_RESULTS:
+                result["truncated"] = True
+            return False, result
+
+        if name == "ha_get_state":
+            entity_id = str(args.get("entity_id") or "")
+            item = client.get_state(entity_id)
+            attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+            return False, {
+                "entity_id": item.get("entity_id"),
+                "friendly_name": attrs.get("friendly_name") or item.get("entity_id"),
+                "state": item.get("state"),
+                "attributes": attrs,
+                "last_changed": item.get("last_changed"),
+                "last_updated": item.get("last_updated"),
+            }
+
+        if name == "ha_call_service":
+            domain = str(args.get("domain") or "")
+            service = str(args.get("service") or "")
+            entity_id = args.get("entity_id")
+            data = args.get("data")
+            resp = client.call_service(domain, service, entity_id=entity_id, data=data)
+            changed = []
+            if isinstance(resp, list):
+                changed = [compact_entity(item) for item in resp if isinstance(item, dict)]
+            return False, {
+                "ok": True,
+                "domain": domain.strip(),
+                "service": service.strip(),
+                "entity_id": normalize_entity_id(entity_id),
+                "changed_states": changed[:25],
+            }
+
+        if name == "ha_get_weather":
+            for item in client.get_states():
+                eid = str(item.get("entity_id") or "")
+                if eid.startswith("weather."):
+                    attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+                    return False, {
+                        "entity_id": eid,
+                        "friendly_name": attrs.get("friendly_name") or eid,
+                        "condition": item.get("state"),
+                        "temperature": attrs.get("temperature"),
+                        "temperature_unit": attrs.get("temperature_unit"),
+                        "humidity": attrs.get("humidity"),
+                        "wind_speed": attrs.get("wind_speed"),
+                        "wind_speed_unit": attrs.get("wind_speed_unit"),
+                        "pressure": attrs.get("pressure"),
+                        "pressure_unit": attrs.get("pressure_unit"),
+                    }
+            return True, {"error": "no weather.* entity found in Home Assistant"}
+
+        return True, {"error": f"unknown tool: {name}"}
+    except Exception as exc:
+        return True, {"error": str(exc)}
+
+
+def handle_rpc_message(
+    msg: dict[str, Any],
+    client: HomeAssistantClient,
+) -> dict[str, Any] | None:
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    has_id = "id" in msg and msg_id is not None
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method == "notifications/initialized" or (isinstance(method, str) and not has_id):
+        return None
+
+    if not isinstance(method, str):
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
+
+    if method == "initialize":
+        client_version = params.get("protocolVersion")
+        negotiated = client_version if isinstance(client_version, str) and client_version else PROTOCOL_VERSION
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": negotiated,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": SERVER_INFO,
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+    if method == "tools/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"tools": TOOLS},
+        }
+
+    if method == "tools/call":
+        name = params.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "tools/call requires string 'name'"},
+            }
+        is_error, payload = handle_tool_call(client, name.strip(), params.get("arguments"))
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(payload, ensure_ascii=False),
+                    }
+                ],
+                "isError": is_error,
+            },
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def main() -> int:
+    client = HomeAssistantClient()
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+
+    while True:
+        line = stdin.readline()
+        if not line:
+            break
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            stdout.write(json.dumps(err_resp, ensure_ascii=False).encode("utf-8") + b"\n")
+            stdout.flush()
+            continue
+
+        if not isinstance(msg, dict):
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            }
+            stdout.write(json.dumps(err_resp, ensure_ascii=False).encode("utf-8") + b"\n")
+            stdout.flush()
+            continue
+
+        resp = handle_rpc_message(msg, client)
+        if resp is not None:
+            stdout.write(json.dumps(resp, ensure_ascii=False).encode("utf-8") + b"\n")
+            stdout.flush()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

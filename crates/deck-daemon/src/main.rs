@@ -1,5 +1,4 @@
 mod audio_loop;
-mod commands;
 mod hardware;
 mod ipc;
 mod smarthome;

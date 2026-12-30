@@ -11,7 +11,6 @@ use deck_session::{detect_current_session, execute_switch_plan, plan_switch, Ses
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::commands;
 use crate::state::AppState;
 
 pub async fn handle_client(stream: UnixStream, state: Arc<AppState>) -> Result<()> {
@@ -104,14 +103,6 @@ async fn process_request(req: IpcRequest, state: &Arc<AppState>) -> IpcResponse 
         },
         IpcRequest::SendPrompt { prompt } => {
             state.push_turn("user", prompt.clone(), "ipc").await;
-            if let Some(reply) = commands::try_handle_local_command(state, &prompt).await {
-                state.push_turn("assistant", reply.clone(), "local").await;
-                state.play_chime(ChimeKind::Done);
-                state.broadcast_snapshot().await;
-                return IpcResponse::PromptResult {
-                    chunks: vec![reply],
-                };
-            }
 
             {
                 let mut hub = state.hub.write().await;
