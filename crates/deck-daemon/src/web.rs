@@ -777,7 +777,7 @@ async fn post_voice_control(
                 job_id,
                 topic_epoch,
                 decision,
-                result.floor_state,
+                result.decision_floor_state,
                 summary,
                 facts,
             );
@@ -4741,7 +4741,19 @@ mod tests {
 
     #[tokio::test]
     async fn voice_hs_status_endpoint_returns_non_secret_config_and_records() {
-        let (state, app) = test_state_and_app();
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.ui_state_path = None;
+        state_mut.hs_services = Arc::new(crate::hs_services::HsServicesClient::new(
+            crate::hs_services::HsConfig {
+                api_key: Some("super-secret-token".into()),
+                ..crate::hs_services::HsConfig::default()
+            },
+        ));
+        let app = build_router(state.clone());
         let resp = app
             .oneshot(
                 Request::builder()
@@ -4755,10 +4767,15 @@ mod tests {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let raw = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            !raw.contains("super-secret-token"),
+            "api_key must never appear in /api/voice/hs/status response"
+        );
+        let body: Value = serde_json::from_str(&raw).unwrap();
         assert!(body["config"].is_object());
         assert!(body["config"].get("api_key").is_none());
-        assert!(body["config"]["api_key_configured"].is_boolean());
+        assert_eq!(body["config"]["api_key_configured"], true);
         assert_eq!(body["config"]["decide_model"], "hs-decide-1-flash");
         assert!(body["config"]["retain_threshold"].is_number());
         assert_eq!(body["config"]["embed_timeout_ms"], 200);
@@ -4766,6 +4783,215 @@ mod tests {
         assert_eq!(body["config"]["decide_timeout_ms"], 5000);
         assert!(body["last_retain_hygiene"].is_null());
         assert!(body["last_reasoner_triage"].is_null());
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn voice_event_done_and_control_reasoner_update_dispatch_hs_decide() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let mock_app = Router::new().route(
+            "/v1/systemone",
+            post(move |Json(body): Json<Value>| {
+                let calls = Arc::clone(&calls_srv);
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let questions = body["questions"].as_object().unwrap();
+                    let mut answers = serde_json::Map::new();
+                    if questions.contains_key("worth_remembering") {
+                        answers.insert(
+                            "worth_remembering".into(),
+                            json!({ "type": "noul", "noul": 0.91 }),
+                        );
+                    }
+                    if questions.contains_key("bank_scope") {
+                        answers.insert(
+                            "bank_scope".into(),
+                            json!({ "type": "choice", "choice": "personal", "confidence": 0.88 }),
+                        );
+                    }
+                    if questions.contains_key("delivery") {
+                        answers.insert(
+                            "delivery".into(),
+                            json!({ "type": "choice", "choice": "speak_now", "confidence": 0.95 }),
+                        );
+                    }
+                    if questions.contains_key("urgency") {
+                        answers.insert(
+                            "urgency".into(),
+                            json!({ "type": "score", "score": 2.1, "confidence": 0.82 }),
+                        );
+                    }
+                    Json(json!({
+                        "model": "hs-decide-1-flash",
+                        "answers": answers
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.ui_state_path = None;
+        state_mut.hs_services = Arc::new(crate::hs_services::HsServicesClient::new(
+            crate::hs_services::HsConfig {
+                decide_url: Some(format!("http://{addr}")),
+                api_key: Some("secret-integration-key".into()),
+                ..crate::hs_services::HsConfig::default()
+            },
+        ));
+        let app = build_router(state.clone());
+
+        // 1. Seed a user turn and POST /api/voice/event with event=done
+        state
+            .push_turn("user", "Remind me I prefer dark mode".into(), "voice")
+            .await;
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/event")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "event": "done", "text": "Noted, dark mode preference saved." })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Wait for background retain hygiene task
+        let mut status_val = Value::Null;
+        for _ in 0..50 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/voice/hs/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            status_val = json_body(resp).await;
+            if !status_val["last_retain_hygiene"].is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status_val["last_retain_hygiene"]["should_retain"], true);
+        assert_eq!(status_val["last_retain_hygiene"]["bank_scope"], "personal");
+        let calls_after_done = calls.load(Ordering::Relaxed);
+        assert_eq!(calls_after_done, 1);
+
+        // 2. Discarded reasoner_update (stale topic_epoch) must NOT call hs-decide
+        {
+            let mut rt = state.continuous_voice.lock().await;
+            rt.fsm.state = deck_core::FloorState::ActiveWindow;
+            rt.fsm.topic_epoch = 5;
+            rt.belief.topic_epoch = 5;
+        }
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/control")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "reasoner_update",
+                            "job_id": "job-stale",
+                            "topic_epoch": 2,
+                            "summary": "old answer",
+                            "facts": [],
+                            "timestamp": unix_now_f64()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ctrl_discarded = json_body(resp).await;
+        assert_eq!(ctrl_discarded["decision"], "discarded");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(calls.load(Ordering::Relaxed), calls_after_done);
+
+        // 3. Non-discarded reasoner_update from ActiveWindow transitions to Thinking,
+        //    but must pass pre-transition floor_state (ActiveWindow) to triage!
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/control")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "kind": "reasoner_update",
+                            "job_id": "job-fresh",
+                            "topic_epoch": 5,
+                            "summary": "fresh answer",
+                            "facts": ["fact one"],
+                            "timestamp": unix_now_f64()
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ctrl_fresh = json_body(resp).await;
+        assert_eq!(ctrl_fresh["decision"], "speak_now");
+        assert_eq!(ctrl_fresh["decision_floor_state"], "active_window");
+        assert_eq!(ctrl_fresh["floor_state"], "thinking");
+
+        let mut status_after = Value::Null;
+        for _ in 0..50 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/voice/hs/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            status_after = json_body(resp).await;
+            if !status_after["last_reasoner_triage"].is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status_after["last_reasoner_triage"]["job_id"], "job-fresh");
+        assert_eq!(
+            status_after["last_reasoner_triage"]["floor_state"],
+            "active_window"
+        );
+        assert_eq!(
+            status_after["last_reasoner_triage"]["delivery"],
+            "speak_now"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 }

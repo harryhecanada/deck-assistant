@@ -1,18 +1,40 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deck_core::{ArbiterDecision, FloorState};
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-use tokio::sync::RwLock;
+use serde_json::{json, Map, Value};
+use tokio::sync::{RwLock, Semaphore};
 
 const DEFAULT_DECIDE_MODEL: &str = "hs-decide-1-flash";
 const DEFAULT_RETAIN_THRESHOLD: f64 = 0.50;
 const DEFAULT_EMBED_TIMEOUT_MS: u64 = 200;
 const DEFAULT_RERANK_TIMEOUT_MS: u64 = 250;
 const DEFAULT_DECIDE_TIMEOUT_MS: u64 = 5000;
+const MAX_CONCURRENT_BACKGROUND_TASKS: usize = 4;
+const MAX_RETAIN_TEXT_CHARS: usize = 2000;
+const MAX_TRIAGE_SUMMARY_CHARS: usize = 2000;
+const MAX_TRIAGE_FACTS: usize = 16;
+const MAX_TRIAGE_FACT_CHARS: usize = 300;
+const MAX_EMBED_RERANK_CHARS: usize = 4000;
+
+const VALID_BANK_SCOPES: &[&str] = &["personal", "home", "project", "skip"];
+const VALID_DELIVERIES: &[&str] = &[
+    "speak_now",
+    "wait_for_active_window",
+    "silent_ntfy",
+    "drop_stale",
+];
+
+fn truncate_utf8(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
 
 fn env_opt_url(key: &str) -> Option<String> {
     let raw = std::env::var(key).ok()?;
@@ -80,6 +102,7 @@ impl std::fmt::Debug for HsConfig {
 }
 
 impl Default for HsConfig {
+    #[allow(dead_code)]
     fn default() -> Self {
         Self {
             embed_url: None,
@@ -144,6 +167,7 @@ pub struct HsConfigStatus {
     pub decide_timeout_ms: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RerankResult {
     pub index: usize,
@@ -226,8 +250,11 @@ pub struct HsStatusResponse {
 pub struct HsServicesClient {
     config: HsConfig,
     http: reqwest::Client,
-    last_retain_hygiene: RwLock<Option<RetainHygieneRecord>>,
-    last_reasoner_triage: RwLock<Option<ReasonerTriageRecord>>,
+    retain_seq: AtomicU64,
+    triage_seq: AtomicU64,
+    bg_permits: Arc<Semaphore>,
+    last_retain_hygiene: RwLock<(u64, Option<RetainHygieneRecord>)>,
+    last_reasoner_triage: RwLock<(u64, Option<ReasonerTriageRecord>)>,
 }
 
 impl HsServicesClient {
@@ -239,7 +266,8 @@ impl HsServicesClient {
         let mut default_headers = HeaderMap::new();
         if let Some(ref key) = config.api_key {
             let bearer = format!("Bearer {key}");
-            if let Ok(val) = HeaderValue::from_str(&bearer) {
+            if let Ok(mut val) = HeaderValue::from_str(&bearer) {
+                val.set_sensitive(true);
                 default_headers.insert(AUTHORIZATION, val);
             } else {
                 tracing::warn!("DECK_HS_API_KEY contains invalid header characters; ignoring header");
@@ -260,8 +288,11 @@ impl HsServicesClient {
         Self {
             config,
             http,
-            last_retain_hygiene: RwLock::new(None),
-            last_reasoner_triage: RwLock::new(None),
+            retain_seq: AtomicU64::new(0),
+            triage_seq: AtomicU64::new(0),
+            bg_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_BACKGROUND_TASKS)),
+            last_retain_hygiene: RwLock::new((0, None)),
+            last_reasoner_triage: RwLock::new((0, None)),
         }
     }
 
@@ -272,22 +303,25 @@ impl HsServicesClient {
     pub async fn status(&self) -> HsStatusResponse {
         HsStatusResponse {
             config: self.config.status_view(),
-            last_retain_hygiene: self.last_retain_hygiene.read().await.clone(),
-            last_reasoner_triage: self.last_reasoner_triage.read().await.clone(),
+            last_retain_hygiene: self.last_retain_hygiene.read().await.1.clone(),
+            last_reasoner_triage: self.last_reasoner_triage.read().await.1.clone(),
         }
     }
 
+    #[allow(dead_code)]
     pub async fn embed(&self, text: &str) -> Option<Vec<f32>> {
         let base_url = self.config.embed_url.as_deref()?;
-        if text.trim().is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return None;
         }
+        let bounded = truncate_utf8(trimmed, MAX_EMBED_RERANK_CHARS);
         let url = format!("{base_url}/embed");
         let resp = self
             .http
             .post(&url)
             .timeout(Duration::from_millis(self.config.embed_timeout_ms))
-            .json(&json!({ "inputs": text }))
+            .json(&json!({ "inputs": bounded }))
             .send()
             .await
             .map_err(|err| {
@@ -308,20 +342,27 @@ impl HsServicesClient {
             })
             .ok()?;
 
-        rows.into_iter().next()
+        rows.into_iter().next().filter(|v| !v.is_empty())
     }
 
+    #[allow(dead_code)]
     pub async fn rerank(&self, query: &str, texts: &[String]) -> Option<Vec<RerankResult>> {
         let base_url = self.config.rerank_url.as_deref()?;
-        if query.trim().is_empty() || texts.is_empty() {
+        let trimmed_query = query.trim();
+        if trimmed_query.is_empty() || texts.is_empty() {
             return None;
         }
+        let bounded_query = truncate_utf8(trimmed_query, MAX_EMBED_RERANK_CHARS);
+        let bounded_texts: Vec<&str> = texts
+            .iter()
+            .map(|t| truncate_utf8(t.trim(), MAX_EMBED_RERANK_CHARS))
+            .collect();
         let url = format!("{base_url}/rerank");
         let resp = self
             .http
             .post(&url)
             .timeout(Duration::from_millis(self.config.rerank_timeout_ms))
-            .json(&json!({ "query": query, "texts": texts }))
+            .json(&json!({ "query": bounded_query, "texts": bounded_texts }))
             .send()
             .await
             .map_err(|err| {
@@ -334,12 +375,15 @@ impl HsServicesClient {
             return None;
         }
 
-        resp.json::<Vec<RerankResult>>()
+        let mut results = resp
+            .json::<Vec<RerankResult>>()
             .await
             .map_err(|err| {
                 tracing::debug!(url = %url, error = %err, "hs-rerank decode failed");
             })
-            .ok()
+            .ok()?;
+        results.retain(|r| r.index < texts.len() && r.score.is_finite());
+        Some(results)
     }
 
     pub async fn decide(
@@ -391,16 +435,37 @@ impl HsServicesClient {
         if self.config.decide_url.is_none() || assistant_text.trim().is_empty() {
             return;
         }
+        let Ok(permit) = Arc::clone(&self.bg_permits).try_acquire_owned() else {
+            tracing::debug!("dropping hs-decide retain hygiene task: concurrency limit reached");
+            return;
+        };
+        let seq = self.retain_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts = unix_now_f64();
         let client = Arc::clone(self);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = client
-                .evaluate_retain_hygiene(user_text.as_deref(), &assistant_text)
+                .evaluate_retain_hygiene_with_meta(seq, ts, user_text.as_deref(), &assistant_text)
                 .await;
         });
     }
 
+    #[cfg(test)]
     pub async fn evaluate_retain_hygiene(
         &self,
+        user_text: Option<&str>,
+        assistant_text: &str,
+    ) -> Option<RetainHygieneRecord> {
+        let seq = self.retain_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts = unix_now_f64();
+        self.evaluate_retain_hygiene_with_meta(seq, ts, user_text, assistant_text)
+            .await
+    }
+
+    async fn evaluate_retain_hygiene_with_meta(
+        &self,
+        seq: u64,
+        ts: f64,
         user_text: Option<&str>,
         assistant_text: &str,
     ) -> Option<RetainHygieneRecord> {
@@ -410,11 +475,15 @@ impl HsServicesClient {
         if assistant_trimmed.is_empty() {
             return None;
         }
+        let user_chars = user_trimmed.chars().count();
+        let assistant_chars = assistant_trimmed.chars().count();
+        let user_bounded = truncate_utf8(user_trimmed, MAX_RETAIN_TEXT_CHARS);
+        let assistant_bounded = truncate_utf8(assistant_trimmed, MAX_RETAIN_TEXT_CHARS);
 
-        let state = if user_trimmed.is_empty() {
-            format!("Assistant reply: {assistant_trimmed}")
+        let state = if user_bounded.is_empty() {
+            format!("Assistant reply: {assistant_bounded}")
         } else {
-            format!("User: {user_trimmed}\nAssistant: {assistant_trimmed}")
+            format!("User: {user_bounded}\nAssistant: {assistant_bounded}")
         };
 
         let mut questions = Map::new();
@@ -445,13 +514,17 @@ impl HsServicesClient {
 
         let response = self.decide(&state, questions).await?;
         let worth_remembering_noul = match response.answers.get("worth_remembering") {
-            Some(DecideAnswer::Noul { noul }) => *noul,
+            Some(DecideAnswer::Noul { noul })
+                if noul.is_finite() && (0.0..=1.0).contains(noul) =>
+            {
+                *noul
+            }
             _ => return None,
         };
         let (bank_scope, bank_confidence) = match response.answers.get("bank_scope") {
             Some(DecideAnswer::Choice {
                 choice, confidence, ..
-            }) => (choice.clone(), *confidence),
+            }) if VALID_BANK_SCOPES.contains(&choice.as_str()) => (choice.clone(), *confidence),
             _ => return None,
         };
 
@@ -460,13 +533,13 @@ impl HsServicesClient {
         let latency_ms = started.elapsed().as_millis() as u64;
 
         let record = RetainHygieneRecord {
-            ts: unix_now_f64(),
+            ts,
             worth_remembering_noul,
             should_retain,
             bank_scope,
             bank_confidence,
-            user_chars: user_trimmed.chars().count(),
-            assistant_chars: assistant_trimmed.chars().count(),
+            user_chars,
+            assistant_chars,
             latency_ms,
         };
 
@@ -479,7 +552,10 @@ impl HsServicesClient {
             "hs-decide retain hygiene evaluated"
         );
 
-        *self.last_retain_hygiene.write().await = Some(record.clone());
+        let mut guard = self.last_retain_hygiene.write().await;
+        if seq > guard.0 {
+            *guard = (seq, Some(record.clone()));
+        }
         Some(record)
     }
 
@@ -496,10 +572,19 @@ impl HsServicesClient {
         if self.config.decide_url.is_none() || sync_decision == ArbiterDecision::Discarded {
             return;
         }
+        let Ok(permit) = Arc::clone(&self.bg_permits).try_acquire_owned() else {
+            tracing::debug!("dropping hs-decide reasoner triage task: concurrency limit reached");
+            return;
+        };
+        let seq = self.triage_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts = unix_now_f64();
         let client = Arc::clone(self);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = client
-                .evaluate_reasoner_triage(
+                .evaluate_reasoner_triage_with_meta(
+                    seq,
+                    ts,
                     job_id,
                     topic_epoch,
                     sync_decision,
@@ -511,6 +596,7 @@ impl HsServicesClient {
         });
     }
 
+    #[cfg(test)]
     pub async fn evaluate_reasoner_triage(
         &self,
         job_id: String,
@@ -523,15 +609,51 @@ impl HsServicesClient {
         if sync_decision == ArbiterDecision::Discarded {
             return None;
         }
+        let seq = self.triage_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts = unix_now_f64();
+        self.evaluate_reasoner_triage_with_meta(
+            seq,
+            ts,
+            job_id,
+            topic_epoch,
+            sync_decision,
+            floor_state,
+            summary,
+            facts,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_reasoner_triage_with_meta(
+        &self,
+        seq: u64,
+        ts: f64,
+        job_id: String,
+        topic_epoch: u64,
+        sync_decision: ArbiterDecision,
+        floor_state: FloorState,
+        summary: &str,
+        facts: &[String],
+    ) -> Option<ReasonerTriageRecord> {
+        if sync_decision == ArbiterDecision::Discarded {
+            return None;
+        }
         let started = Instant::now();
-        let facts_line = if facts.is_empty() {
+        let summary_bounded = truncate_utf8(summary.trim(), MAX_TRIAGE_SUMMARY_CHARS);
+        let bounded_facts: Vec<&str> = facts
+            .iter()
+            .take(MAX_TRIAGE_FACTS)
+            .map(|f| truncate_utf8(f.trim(), MAX_TRIAGE_FACT_CHARS))
+            .filter(|f| !f.is_empty())
+            .collect();
+        let facts_line = if bounded_facts.is_empty() {
             String::new()
         } else {
-            format!("\nFacts: {}", facts.join("; "))
+            format!("\nFacts: {}", bounded_facts.join("; "))
         };
         let state = format!(
-            "Job: {job_id}\nTopic epoch: {topic_epoch}\nFloor state: {floor_state:?}\nSync arbiter decision: {sync_decision:?}\nSummary: {}{facts_line}",
-            summary.trim()
+            "Job: {job_id}\nTopic epoch: {topic_epoch}\nFloor state: {floor_state:?}\nSync arbiter decision: {sync_decision:?}\nSummary: {summary_bounded}{facts_line}"
         );
 
         let mut questions = Map::new();
@@ -566,19 +688,19 @@ impl HsServicesClient {
         let (delivery, delivery_confidence) = match response.answers.get("delivery") {
             Some(DecideAnswer::Choice {
                 choice, confidence, ..
-            }) => (choice.clone(), *confidence),
+            }) if VALID_DELIVERIES.contains(&choice.as_str()) => (choice.clone(), *confidence),
             _ => return None,
         };
         let (urgency_score, urgency_confidence) = match response.answers.get("urgency") {
             Some(DecideAnswer::Score {
                 score, confidence, ..
-            }) => (*score, *confidence),
+            }) if score.is_finite() && (0.0..=3.0).contains(score) => (*score, *confidence),
             _ => return None,
         };
         let latency_ms = started.elapsed().as_millis() as u64;
 
         let record = ReasonerTriageRecord {
-            ts: unix_now_f64(),
+            ts,
             job_id,
             topic_epoch,
             sync_decision,
@@ -603,7 +725,10 @@ impl HsServicesClient {
             "hs-decide reasoner triage evaluated"
         );
 
-        *self.last_reasoner_triage.write().await = Some(record.clone());
+        let mut guard = self.last_reasoner_triage.write().await;
+        if seq > guard.0 {
+            *guard = (seq, Some(record.clone()));
+        }
         Some(record)
     }
 }
@@ -885,5 +1010,313 @@ mod tests {
             ..HsConfig::default()
         });
         assert!(client.embed("slow query").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn non_2xx_empty_embed_and_invalid_rerank_entries_handled() {
+        let app = Router::new()
+            .route(
+                "/embed",
+                post(|| async { Json(json!([[]])) }),
+            )
+            .route(
+                "/rerank",
+                post(|| async {
+                    Json(json!([
+                        { "index": 0, "score": 0.5 },
+                        { "index": 9, "score": 0.99 },
+                        { "index": 1, "score": "bad" }
+                    ]))
+                }),
+            )
+            .route(
+                "/v1/systemone",
+                post(|| async { axum::http::StatusCode::BAD_GATEWAY }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HsServicesClient::new(HsConfig {
+            embed_url: Some(format!("http://{addr}")),
+            rerank_url: Some(format!("http://{addr}")),
+            decide_url: Some(format!("http://{addr}")),
+            ..HsConfig::default()
+        });
+
+        // Empty embed row `[[]]` returns None
+        assert!(client.embed("hello").await.is_none());
+
+        // Non-2xx decide returns None
+        assert!(client
+            .evaluate_retain_hygiene(Some("u"), "a")
+            .await
+            .is_none());
+
+        // Separate server with valid rerank JSON including out-of-bounds index
+        let rerank_app = Router::new().route(
+            "/rerank",
+            post(|| async {
+                Json(json!([
+                    { "index": 0, "score": 0.42 },
+                    { "index": 5, "score": 0.99 }
+                ]))
+            }),
+        );
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener2, rerank_app).await;
+        });
+        let client2 = HsServicesClient::new(HsConfig {
+            rerank_url: Some(format!("http://{addr2}")),
+            ..HsConfig::default()
+        });
+        let ranked = client2.rerank("q", &["only one".into()]).await.unwrap();
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].index, 0);
+
+        // Non-2xx embed/rerank
+        let err_app = Router::new()
+            .route(
+                "/embed",
+                post(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/rerank",
+                post(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            );
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener3, err_app).await;
+        });
+        let client3 = HsServicesClient::new(HsConfig {
+            embed_url: Some(format!("http://{addr3}")),
+            rerank_url: Some(format!("http://{addr3}")),
+            ..HsConfig::default()
+        });
+        assert!(client3.embed("x").await.is_none());
+        assert!(client3.rerank("q", &["a".into()]).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn validates_bank_scope_delivery_ranges_and_should_retain_false() {
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(|Json(body): Json<Value>| async move {
+                let state_str = body["state"].as_str().unwrap_or("");
+                let answers = if state_str.contains("BAD_SCOPE") {
+                    json!({
+                        "worth_remembering": { "type": "noul", "noul": 0.9 },
+                        "bank_scope": { "type": "choice", "choice": "unknown_bank" }
+                    })
+                } else if state_str.contains("BAD_NOUL") {
+                    json!({
+                        "worth_remembering": { "type": "noul", "noul": 1.5 },
+                        "bank_scope": { "type": "choice", "choice": "home" }
+                    })
+                } else if state_str.contains("LOW_SCORE") {
+                    json!({
+                        "worth_remembering": { "type": "noul", "noul": 0.2 },
+                        "bank_scope": { "type": "choice", "choice": "home" }
+                    })
+                } else if state_str.contains("SKIP_SCOPE") {
+                    json!({
+                        "worth_remembering": { "type": "noul", "noul": 0.95 },
+                        "bank_scope": { "type": "choice", "choice": "skip" }
+                    })
+                } else if state_str.contains("BAD_DELIVERY") {
+                    json!({
+                        "delivery": { "type": "choice", "choice": "yell_loudly" },
+                        "urgency": { "type": "score", "score": 1.0 }
+                    })
+                } else {
+                    json!({
+                        "delivery": { "type": "choice", "choice": "speak_now" },
+                        "urgency": { "type": "score", "score": 4.2 }
+                    })
+                };
+                Json(json!({ "model": "hs-decide-1-flash", "answers": answers }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HsServicesClient::new(HsConfig {
+            decide_url: Some(format!("http://{addr}")),
+            retain_threshold: 0.50,
+            ..HsConfig::default()
+        });
+
+        assert!(client
+            .evaluate_retain_hygiene(None, "BAD_SCOPE")
+            .await
+            .is_none());
+        assert!(client
+            .evaluate_retain_hygiene(None, "BAD_NOUL")
+            .await
+            .is_none());
+
+        let low = client
+            .evaluate_retain_hygiene(None, "LOW_SCORE")
+            .await
+            .unwrap();
+        assert!(!low.should_retain);
+
+        let skip = client
+            .evaluate_retain_hygiene(None, "SKIP_SCOPE")
+            .await
+            .unwrap();
+        assert!(!skip.should_retain);
+        assert_eq!(skip.bank_scope, "skip");
+
+        assert!(client
+            .evaluate_reasoner_triage(
+                "j1".into(),
+                1,
+                ArbiterDecision::Queued,
+                FloorState::Thinking,
+                "BAD_DELIVERY",
+                &[],
+            )
+            .await
+            .is_none());
+        assert!(client
+            .evaluate_reasoner_triage(
+                "j2".into(),
+                1,
+                ArbiterDecision::Queued,
+                FloorState::Thinking,
+                "BAD_URGENCY",
+                &[],
+            )
+            .await
+            .is_none());
+    }
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        let s = "hello 你好🌍world";
+        assert_eq!(truncate_utf8(s, 0), "");
+        assert_eq!(truncate_utf8(s, 5), "hello");
+        assert_eq!(truncate_utf8(s, 8), "hello 你好");
+        assert_eq!(truncate_utf8(s, 9), "hello 你好🌍");
+        assert_eq!(truncate_utf8(s, 100), s);
+    }
+
+    #[tokio::test]
+    async fn retain_truncates_payload_but_preserves_original_char_counts() {
+        let (base_url, mock) = spawn_mock_server().await;
+        let client = HsServicesClient::new(HsConfig {
+            decide_url: Some(base_url),
+            ..HsConfig::default()
+        });
+        let long_user = "你".repeat(2500);
+        let long_assistant = "a".repeat(2400);
+        let rec = client
+            .evaluate_retain_hygiene(Some(&long_user), &long_assistant)
+            .await
+            .unwrap();
+        assert_eq!(rec.user_chars, 2500);
+        assert_eq!(rec.assistant_chars, 2400);
+
+        let body = mock.last_decide_body.lock().unwrap().clone().unwrap();
+        let state_str = body["state"].as_str().unwrap();
+        assert!(state_str.chars().count() < 4100);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_seq_does_not_overwrite_newer_record() {
+        let app = Router::new().route(
+            "/v1/systemone",
+            post(|Json(body): Json<Value>| async move {
+                let state_str = body["state"].as_str().unwrap_or("");
+                if state_str.contains("SLOW") {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                Json(json!({
+                    "model": "hs-decide-1-flash",
+                    "answers": {
+                        "worth_remembering": { "type": "noul", "noul": 0.8 },
+                        "bank_scope": {
+                            "type": "choice",
+                            "choice": if state_str.contains("SLOW") { "home" } else { "project" }
+                        },
+                        "delivery": {
+                            "type": "choice",
+                            "choice": if state_str.contains("SLOW") { "silent_ntfy" } else { "speak_now" }
+                        },
+                        "urgency": { "type": "score", "score": 1.5 }
+                    }
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = Arc::new(HsServicesClient::new(HsConfig {
+            decide_url: Some(format!("http://{addr}")),
+            ..HsConfig::default()
+        }));
+
+        // seq=1 (slow) starts before seq=2 (fast); seq=2 finishes first, seq=1 must NOT overwrite
+        let c1 = Arc::clone(&client);
+        let t1 = tokio::spawn(async move {
+            c1.evaluate_retain_hygiene_with_meta(1, 100.0, None, "SLOW")
+                .await
+        });
+        let c2 = Arc::clone(&client);
+        let t2 = tokio::spawn(async move {
+            c2.evaluate_retain_hygiene_with_meta(2, 200.0, None, "FAST")
+                .await
+        });
+        let _ = tokio::join!(t1, t2);
+        let status = client.status().await;
+        let retain = status.last_retain_hygiene.unwrap();
+        assert_eq!(retain.bank_scope, "project");
+        assert!((retain.ts - 200.0).abs() < 1e-6);
+
+        let c3 = Arc::clone(&client);
+        let t3 = tokio::spawn(async move {
+            c3.evaluate_reasoner_triage_with_meta(
+                1,
+                100.0,
+                "job-slow".into(),
+                1,
+                ArbiterDecision::Queued,
+                FloorState::Thinking,
+                "SLOW",
+                &[],
+            )
+            .await
+        });
+        let c4 = Arc::clone(&client);
+        let t4 = tokio::spawn(async move {
+            c4.evaluate_reasoner_triage_with_meta(
+                2,
+                200.0,
+                "job-fast".into(),
+                2,
+                ArbiterDecision::SpeakNow,
+                FloorState::ActiveWindow,
+                "FAST",
+                &[],
+            )
+            .await
+        });
+        let _ = tokio::join!(t3, t4);
+        let triage = client.status().await.last_reasoner_triage.unwrap();
+        assert_eq!(triage.job_id, "job-fast");
+        assert_eq!(triage.delivery, "speak_now");
+        assert!((triage.ts - 200.0).abs() < 1e-6);
     }
 }
