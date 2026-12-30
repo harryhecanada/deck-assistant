@@ -5,7 +5,7 @@ pub mod state;
 
 pub use config::{
     AppConfig, AudioConfig, ConfigError, HarnessConfig, HarnessKind, HomeAssistantConfig,
-    IpcConfig, SessionConfig, WakeConfig, WebConfig,
+    IpcConfig, SessionConfig, WakeConfig, WakeMode, WebConfig,
 };
 pub use domain::{
     Alarm, ConversationTurn, DeviceState, SmartDomain, SmartEntity, Timer, TimerStatus, UiSnapshot,

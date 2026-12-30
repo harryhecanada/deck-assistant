@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use deck_audio_in::{
     AlsaDeviceSpec, AudioBackend, ChimeKind, MonoFrameSource, SubprocessMonoCapture,
 };
-use deck_core::{AppConfig, AssistantState, StateEvent};
+use deck_core::{AppConfig, AssistantState, StateEvent, WakeMode};
 use deck_wake::{EnergyVad, KwsWatchdog, StreamHealth, StubEnergyWakeDetector, WakeDetector};
 use tracing::{info, warn};
 
@@ -42,8 +42,10 @@ pub fn spawn_audio_listener(state: Arc<AppState>, cfg: AppConfig) {
         };
 
         let mut vad = EnergyVad::new(cfg.wake.vad_energy_db, cfg.wake.vad_hangover_frames);
-        let mut detector =
-            StubEnergyWakeDetector::new(&cfg.wake.keyword, cfg.wake.vad_energy_db + 10.0, 12);
+        let mut detector = (cfg.wake.mode == WakeMode::Builtin).then(|| {
+            StubEnergyWakeDetector::new(&cfg.wake.keyword, cfg.wake.vad_energy_db + 10.0, 12)
+        });
+        info!(mode = ?cfg.wake.mode, "wake detector configured");
         let mut watchdog = KwsWatchdog::new(
             Duration::from_secs(cfg.wake.watchdog_stall_secs),
             cfg.wake.watchdog_silent_frames,
@@ -96,7 +98,7 @@ pub fn spawn_audio_listener(state: Arc<AppState>, cfg: AppConfig) {
                     };
 
                     if !is_muted {
-                        if let Some(hit) = detector.process_frame(slice) {
+                        if let Some(hit) = detector.as_mut().and_then(|d| d.process_frame(slice)) {
                             handle.block_on(async {
                                 let triggered = {
                                     let mut hub = state.hub.write().await;

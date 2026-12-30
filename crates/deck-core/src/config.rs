@@ -82,9 +82,19 @@ impl Default for AudioConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeMode {
+    #[default]
+    Builtin,
+    External,
+    Disabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WakeConfig {
+    pub mode: WakeMode,
     pub keyword: String,
     pub model_path: PathBuf,
     pub threshold: f32,
@@ -97,6 +107,7 @@ pub struct WakeConfig {
 impl Default for WakeConfig {
     fn default() -> Self {
         Self {
+            mode: WakeMode::Builtin,
             keyword: "hey deck".into(),
             model_path: PathBuf::from("/usr/share/deck-assistant/models/wake_mono.onnx"),
             threshold: 0.65,
@@ -214,6 +225,7 @@ mod tests {
         assert_eq!(cfg.audio.device, "default");
         assert_eq!(cfg.audio.sample_rate, 16_000);
         assert_eq!(cfg.audio.channels, 1);
+        assert_eq!(cfg.wake.mode, WakeMode::Builtin);
         assert_eq!(cfg.wake.keyword, "hey deck");
         assert_eq!(cfg.wake.watchdog_stall_secs, 5);
         assert_eq!(cfg.harness.kind, HarnessKind::StdioCli);
@@ -221,5 +233,14 @@ mod tests {
         assert_eq!(cfg.session.default_exit_mode, "gamescope");
         assert_eq!(cfg.web.bind, "0.0.0.0:8930");
         assert_eq!(cfg.web.ui_dir, None);
+    }
+
+    #[test]
+    fn parses_external_and_disabled_wake_modes() {
+        let ext = AppConfig::from_toml_str("[wake]\nmode = \"external\"\n").unwrap();
+        assert_eq!(ext.wake.mode, WakeMode::External);
+
+        let off = AppConfig::from_toml_str("[wake]\nmode = \"disabled\"\n").unwrap();
+        assert_eq!(off.wake.mode, WakeMode::Disabled);
     }
 }

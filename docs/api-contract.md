@@ -80,10 +80,14 @@ Submit a text or transcribed voice prompt. Attempts local fast-path command hand
 - **Errors:** `400 Bad Request` (empty prompt), `502 Bad Gateway` (harness error)
 
 #### `POST /api/voice/wake`
-Toggle listening state (`Idle` <-> `Listening`), play wake chime, and duck/unduck media.
+Control listening state (`Idle` <-> `Listening`), play wake chime, and duck/unduck media. Backwards-compatible with an empty body (`{}`).
 
-- **Request:** `{}`
-- **Response (`200 OK`):** `{ "assistant_state": "listening", "snapshot": { ... } }`
+- **Request (all fields optional):**
+  `{ "action": "toggle" | "listen" | "idle", "keyword": "花花", "source": "sherpa-kws" }`
+  - `"listen"` is **idempotent**: enters `listening` if idle, no-ops (`changed: false`) if already listening (recommended for external wake-word sidecars).
+  - `"idle"` returns to `idle`.
+  - `"toggle"` (default when omitted) toggles between `idle` and `listening`.
+- **Response (`200 OK`):** `{ "assistant_state": "listening", "changed": true, "snapshot": { ... } }`
 
 ---
 

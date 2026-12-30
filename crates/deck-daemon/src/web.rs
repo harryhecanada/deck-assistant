@@ -451,27 +451,55 @@ async fn post_voice_prompt(
     }
 }
 
-async fn post_voice_wake(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let next_state = {
+#[derive(Debug, Default, Deserialize)]
+struct WakeBody {
+    action: Option<String>,
+    keyword: Option<String>,
+    source: Option<String>,
+}
+
+async fn post_voice_wake(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<WakeBody>>,
+) -> impl IntoResponse {
+    let body = body.map(|b| b.0).unwrap_or_default();
+    let action = body.action.as_deref().unwrap_or("toggle");
+    let (next_state, changed) = {
         let mut hub = state.hub.write().await;
-        if hub.assistant_state == AssistantState::Listening {
-            hub.assistant_state = AssistantState::Idle;
-            AssistantState::Idle
-        } else {
-            let next = hub
-                .assistant_state
-                .transition(&StateEvent::WakeDetected)
-                .unwrap_or(AssistantState::Listening);
-            hub.assistant_state = next;
-            next
-        }
+        let prev = hub.assistant_state;
+        let next = match action {
+            "listen" | "wake" => {
+                if prev == AssistantState::Listening {
+                    AssistantState::Listening
+                } else {
+                    prev.transition(&StateEvent::WakeDetected)
+                        .unwrap_or(AssistantState::Listening)
+                }
+            }
+            "idle" | "cancel" => AssistantState::Idle,
+            _ => {
+                if prev == AssistantState::Listening {
+                    AssistantState::Idle
+                } else {
+                    prev.transition(&StateEvent::WakeDetected)
+                        .unwrap_or(AssistantState::Listening)
+                }
+            }
+        };
+        hub.assistant_state = next;
+        (next, next != prev)
     };
 
-    if next_state == AssistantState::Listening {
-        state.play_chime(ChimeKind::Wake);
-        state.duck_media().await;
-    } else {
-        state.unduck_media().await;
+    if changed {
+        if let Some(kw) = body.keyword.as_deref() {
+            tracing::info!(keyword = %kw, source = body.source.as_deref().unwrap_or("external"), "external wake trigger");
+        }
+        if next_state == AssistantState::Listening {
+            state.play_chime(ChimeKind::Wake);
+            state.duck_media().await;
+        } else {
+            state.unduck_media().await;
+        }
     }
 
     let snap = state.snapshot().await;
@@ -482,6 +510,7 @@ async fn post_voice_wake(State(state): State<Arc<AppState>>) -> impl IntoRespons
         StatusCode::OK,
         Json(json!({
             "assistant_state": next_state,
+            "changed": changed,
             "snapshot": snap,
         })),
     )
@@ -1582,5 +1611,82 @@ mod tests {
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
         let bad_body = json_body(bad_resp).await;
         assert_eq!(bad_body["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn voice_wake_supports_idempotent_external_actions() {
+        let app = test_app();
+
+        // First listen triggers transition
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/wake")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"action":"listen","keyword":"花花","source":"sherpa-kws"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = json_body(r1).await;
+        assert_eq!(b1["assistant_state"], "listening");
+        assert_eq!(b1["changed"], true);
+
+        // Duplicate listen is a no-op
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/wake")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action":"listen"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = json_body(r2).await;
+        assert_eq!(b2["assistant_state"], "listening");
+        assert_eq!(b2["changed"], false);
+
+        // Idle resets cleanly
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/wake")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"action":"idle"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let b3 = json_body(r3).await;
+        assert_eq!(b3["assistant_state"], "idle");
+        assert_eq!(b3["changed"], true);
+
+        // Empty body remains backwards-compatible toggle
+        let r4 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/wake")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+        let b4 = json_body(r4).await;
+        assert_eq!(b4["assistant_state"], "listening");
+        assert_eq!(b4["changed"], true);
     }
 }

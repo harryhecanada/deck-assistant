@@ -54,9 +54,10 @@ Multiple people and agents deploy to the same Steam Deck (`ssh steamdeck`, user 
 
 `deck-assistant` intentionally allows external wake-word sidecar processes instead of requiring every KWS engine or language (e.g. Chinese `sherpa-onnx`, `openWakeWord`, Porcupine) to be compiled into the daemon.
 
-1. Read the shared 16 kHz mono PipeWire virtual mic (`deck-farfield-mic`). PipeWire fans out a single source natively to multiple readers, so no audio proxy is needed.
-2. When the sidecar detects a wake phrase, check `GET http://127.0.0.1:8930/api/snapshot` (only trigger if `assistant_state == "idle"`) and call `POST http://127.0.0.1:8930/api/voice/wake` with `{}` to enter listening state, play the wake chime, and duck media. (Note: `POST /api/voice/wake` toggles `idle` <-> `listening`.)
-3. After your sidecar runs ASR on the utterance, submit the transcribed text directly to `POST http://127.0.0.1:8930/api/voice/prompt` with `{"text": "..."}` so `deck-assistantd` handles local fast-path commands, Home Assistant actions, timers, and LLM routing.
+1. Set `mode = "external"` under `[wake]` in `~/.config/deck-assistant/config.toml` and restart `deck-assistant-voice.service`. The daemon keeps the live auto-scaled mic meter and watchdog running, while disabling the built-in wake detector so there are no duplicate triggers.
+2. Read the shared 16 kHz mono PipeWire virtual mic (`deck-farfield-mic`). PipeWire fans out a single source natively to multiple readers, so no audio proxy is needed.
+3. When the sidecar detects a wake phrase, call `POST http://127.0.0.1:8930/api/voice/wake` with `{"action": "listen", "keyword": "花花", "source": "sherpa-kws"}`. Using `"action": "listen"` is idempotent (it will not accidentally toggle listening back off on duplicate hits).
+4. After your sidecar runs ASR on the utterance, submit the transcribed text directly to `POST http://127.0.0.1:8930/api/voice/prompt` with `{"text": "..."}` so `deck-assistantd` handles local fast-path commands, Home Assistant actions, timers, and LLM routing.
 
 Keep sidecars strictly focused on audio wake/ASR — do not add a competing HTTP server, Wayland session, or `plasmalogin` entry.
 

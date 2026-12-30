@@ -11,6 +11,8 @@ pre_roll_ms = 1500
 # unduck_media_cmd = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 1.0"
 
 [wake]
+# Wake mode: "builtin" (on-daemon detector), "external" (sidecar calls POST /api/voice/wake), or "disabled"
+mode = "builtin"
 keyword = "hey deck"
 model_path = "/usr/share/deck-assistant/models/wake_mono.onnx"
 threshold = 0.65
