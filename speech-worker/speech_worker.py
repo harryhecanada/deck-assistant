@@ -76,11 +76,13 @@ KWS_DIR = MODELS_DIR / "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
 KEYWORDS_FILE = MODELS_DIR / "keywords_huahua.txt"
 ASR_DIR = MODELS_DIR / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
 TTS_DIR = MODELS_DIR / "vits-icefall-zh-aishell3"
+MELO_DIR = Path.home() / ".local/share/deck-assistant/models/vits-melo-tts-zh_en"
 MATCHA_DIR = Path.home() / ".local/share/deck-assistant/models/matcha-icefall-zh-baker"
 MATCHA_VOCODER = Path.home() / ".local/share/deck-assistant/models/vocos-22khz-univ.onnx"
 
 TTS_SID = int(os.environ.get("DECK_TTS_SID", "173"))
 TTS_ENGINE = os.environ.get("DECK_TTS_ENGINE", "local").strip().lower()
+TTS_LOCAL_MODEL = os.environ.get("DECK_TTS_LOCAL_MODEL", "auto").strip().lower()
 TTS_EDGE_VOICE = os.environ.get("DECK_TTS_EDGE_VOICE", "zh-CN-XiaoxiaoNeural").strip()
 TTS_EDGE_SR = 24000
 TTS_EDGE_TIMEOUT = float(os.environ.get("DECK_TTS_EDGE_TIMEOUT", "5.0"))
@@ -711,16 +713,79 @@ def build_asr():
     )
 
 
+def _select_local_tts_backend(
+    preferred: str,
+    melo_dir: Path,
+    matcha_dir: Path,
+    matcha_vocoder: Path,
+    aishell_dir: Path,
+) -> str:
+    """Select local TTS backend ('melo', 'matcha', or 'aishell3') from preference and disk state."""
+    del aishell_dir  # aishell3 is the unconditional last-resort fallback
+    pref = (preferred or "auto").strip().lower()
+    has_melo = (melo_dir / "model.onnx").exists()
+    has_matcha = (matcha_dir / "model-steps-3.onnx").exists() and matcha_vocoder.exists()
+    if pref == "melo" and has_melo:
+        return "melo"
+    if pref == "matcha" and has_matcha:
+        return "matcha"
+    if pref == "aishell3":
+        return "aishell3"
+    if has_melo:
+        return "melo"
+    if has_matcha:
+        return "matcha"
+    return "aishell3"
+
+
+def _local_tts_source(sr: int) -> str:
+    if sr == 44100:
+        return "melo"
+    if sr == 22050:
+        return "matcha"
+    return "local"
+
+
 def _local_tts_params(tts) -> tuple[int, float]:
-    if tts.sample_rate == 22050 or getattr(tts, "num_speakers", 1) == 1:
+    if tts.sample_rate in (22050, 44100) or getattr(tts, "num_speakers", 1) == 1:
         return 0, 1.0
     return TTS_SID, 1.08
 
 
 def build_tts():
     assert sherpa_onnx is not None
-    acoustic = MATCHA_DIR / "model-steps-3.onnx"
-    if acoustic.exists() and MATCHA_VOCODER.exists():
+    pref = (TTS_LOCAL_MODEL or "auto").strip().lower()
+    backend = _select_local_tts_backend(pref, MELO_DIR, MATCHA_DIR, MATCHA_VOCODER, TTS_DIR)
+    if pref != "auto" and backend != pref:
+        log.warning("[init] requested local TTS %r unavailable; using %s", pref, backend)
+
+    if backend == "melo":
+        log.info("[init] loading local TTS %s", MELO_DIR.name)
+        fsts = [
+            str(MELO_DIR / name)
+            for name in ("phone.fst", "date.fst", "number.fst", "new_heteronym.fst")
+            if (MELO_DIR / name).exists()
+        ]
+        cfg = sherpa_onnx.OfflineTtsConfig(
+            model=sherpa_onnx.OfflineTtsModelConfig(
+                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                    model=str(MELO_DIR / "model.onnx"),
+                    lexicon=str(MELO_DIR / "lexicon.txt"),
+                    tokens=str(MELO_DIR / "tokens.txt"),
+                    dict_dir=str(MELO_DIR / "dict"),
+                ),
+                provider="cpu",
+                num_threads=4,
+            ),
+            rule_fsts=",".join(fsts),
+            max_num_sentences=1,
+        )
+        tts = sherpa_onnx.OfflineTts(cfg)
+        log.info("[init] local TTS ready (melo, sr=%d)", tts.sample_rate)
+        return tts
+
+    if backend == "matcha":
+        acoustic = MATCHA_DIR / "model-steps-3.onnx"
         log.info("[init] loading local TTS %s + %s", MATCHA_DIR.name, MATCHA_VOCODER.name)
         fsts = [
             str(MATCHA_DIR / name)
@@ -746,7 +811,7 @@ def build_tts():
         log.info("[init] local TTS ready (matcha, sr=%d)", tts.sample_rate)
         return tts
 
-    log.info("[init] Matcha not found; loading fallback local TTS %s", TTS_DIR.name)
+    log.info("[init] loading fallback local TTS %s", TTS_DIR.name)
     cfg = sherpa_onnx.OfflineTtsConfig(
         model=sherpa_onnx.OfflineTtsModelConfig(
             vits=sherpa_onnx.OfflineTtsVitsModelConfig(
@@ -759,7 +824,9 @@ def build_tts():
         ),
         max_num_sentences=1,
     )
-    return sherpa_onnx.OfflineTts(cfg)
+    tts = sherpa_onnx.OfflineTts(cfg)
+    log.info("[init] local TTS ready (aishell3, sr=%d)", tts.sample_rate)
+    return tts
 
 
 def cache_ack_local(tts) -> tuple[bytes, int]:
@@ -813,7 +880,7 @@ def _pacat_cmd(sr: int) -> list[str]:
 
 # ---------------------------------------------------------------- streaming TTS
 class StreamingSpeaker:
-    """Streams clauses via local Matcha (22.05 kHz) or Rust edge-tts (24 kHz) into pacat."""
+    """Streams clauses via local TTS (Melo 44.1 kHz / Matcha 22.05 kHz / VITS) or Rust edge-tts (24 kHz) into pacat."""
 
     def __init__(self, tts, ack_pcm: tuple[bytes, int], events: DaemonEventPoster) -> None:
         self.tts = tts
@@ -869,9 +936,7 @@ class StreamingSpeaker:
         audio = self.tts.generate(clean, sid=sid, speed=speed)
         if not audio.samples:
             return b"", self.sr, "local:empty"
-        return normalize_pcm_s16(np.array(audio.samples, dtype=np.float32)), self.sr, (
-            "matcha" if self.sr == 22050 else "local"
-        )
+        return normalize_pcm_s16(np.array(audio.samples, dtype=np.float32)), self.sr, _local_tts_source(self.sr)
 
     def play_ack_async(self) -> None:
         def _run() -> None:

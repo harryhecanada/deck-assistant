@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import math
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -159,6 +161,69 @@ class TestBargeInAndWsTransitions(unittest.TestCase):
         self.assertFalse(sw.should_trigger_external_listen("listening", "listening"))
         self.assertFalse(sw.should_trigger_external_listen("speaking", "listening"))
         self.assertTrue(sw.should_trigger_external_listen("idle", "listening"))
+
+
+class TestLocalTtsSelection(unittest.TestCase):
+    def _make_tree(self, root: Path, *, melo: bool = False, matcha: bool = False) -> tuple[Path, Path, Path, Path]:
+        melo_dir = root / "melo"
+        matcha_dir = root / "matcha"
+        matcha_vocoder = root / "vocos-22khz-univ.onnx"
+        aishell_dir = root / "aishell3"
+        melo_dir.mkdir()
+        matcha_dir.mkdir()
+        aishell_dir.mkdir()
+        if melo:
+            (melo_dir / "model.onnx").write_bytes(b"melo")
+        if matcha:
+            (matcha_dir / "model-steps-3.onnx").write_bytes(b"matcha")
+            matcha_vocoder.write_bytes(b"vocoder")
+        return melo_dir, matcha_dir, matcha_vocoder, aishell_dir
+
+    def test_auto_prefers_melo_over_matcha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            melo, matcha, vocoder, aishell = self._make_tree(Path(tmp), melo=True, matcha=True)
+            self.assertEqual(sw._select_local_tts_backend("auto", melo, matcha, vocoder, aishell), "melo")
+
+    def test_auto_falls_back_to_matcha_when_melo_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            melo, matcha, vocoder, aishell = self._make_tree(Path(tmp), melo=False, matcha=True)
+            self.assertEqual(sw._select_local_tts_backend("auto", melo, matcha, vocoder, aishell), "matcha")
+
+    def test_auto_falls_back_to_aishell3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            melo, matcha, vocoder, aishell = self._make_tree(Path(tmp), melo=False, matcha=False)
+            self.assertEqual(sw._select_local_tts_backend("auto", melo, matcha, vocoder, aishell), "aishell3")
+
+    def test_explicit_matcha_when_melo_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            melo, matcha, vocoder, aishell = self._make_tree(Path(tmp), melo=True, matcha=True)
+            self.assertEqual(sw._select_local_tts_backend("matcha", melo, matcha, vocoder, aishell), "matcha")
+
+    def test_explicit_aishell3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            melo, matcha, vocoder, aishell = self._make_tree(Path(tmp), melo=True, matcha=True)
+            self.assertEqual(sw._select_local_tts_backend("aishell3", melo, matcha, vocoder, aishell), "aishell3")
+
+    def test_explicit_melo_missing_falls_back_to_matcha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            melo, matcha, vocoder, aishell = self._make_tree(Path(tmp), melo=False, matcha=True)
+            self.assertEqual(sw._select_local_tts_backend("melo", melo, matcha, vocoder, aishell), "matcha")
+
+    def test_unknown_value_falls_back_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            melo, matcha, vocoder, aishell = self._make_tree(Path(tmp), melo=True, matcha=True)
+            self.assertEqual(sw._select_local_tts_backend("unknown", melo, matcha, vocoder, aishell), "melo")
+
+    def test_local_tts_source(self) -> None:
+        self.assertEqual(sw._local_tts_source(44100), "melo")
+        self.assertEqual(sw._local_tts_source(22050), "matcha")
+        self.assertEqual(sw._local_tts_source(8000), "local")
+
+    def test_local_tts_params_44k_and_single_speaker(self) -> None:
+        self.assertEqual(sw._local_tts_params(types.SimpleNamespace(sample_rate=44100, num_speakers=1)), (0, 1.0))
+        self.assertEqual(sw._local_tts_params(types.SimpleNamespace(sample_rate=44100, num_speakers=4)), (0, 1.0))
+        self.assertEqual(sw._local_tts_params(types.SimpleNamespace(sample_rate=8000, num_speakers=1)), (0, 1.0))
+        self.assertEqual(sw._local_tts_params(types.SimpleNamespace(sample_rate=8000, num_speakers=174)), (sw.TTS_SID, 1.08))
 
 
 if __name__ == "__main__":
