@@ -140,6 +140,7 @@ async fn main() -> Result<()> {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     HarnessEvent::Delta(text) => println!("{text}"),
+                    HarnessEvent::SegmentBoundary => {}
                     HarnessEvent::ToolCall { name, args } => {
                         println!("[tool:{name}] {args}");
                     }

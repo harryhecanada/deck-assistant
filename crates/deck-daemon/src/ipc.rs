@@ -127,6 +127,7 @@ async fn process_request(req: IpcRequest, state: &Arc<AppState>) -> IpcResponse 
                     while let Some(ev) = rx.recv().await {
                         match ev {
                             HarnessEvent::Delta(text) => chunks.push(text),
+                            HarnessEvent::SegmentBoundary => {}
                             HarnessEvent::ToolCall { name, args } => {
                                 chunks.push(format!("[tool:{name} {args}]"));
                             }

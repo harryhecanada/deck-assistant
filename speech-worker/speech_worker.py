@@ -246,7 +246,6 @@ _SPOKEN_EMOTIONS = (
     "excited",
 )
 _XML_THINK_RE = re.compile(r"<(think|thinking)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
-_LEADING_THINKING_TAG_RE = re.compile(r"^\s*(?:\[\s*thinking\s*\]|【\s*thinking\s*】)", re.IGNORECASE)
 _EMOTION_TAG_RE = re.compile(
     r"(?:\[\s*(?:" + "|".join(_SPOKEN_EMOTIONS) + r")\s*\]|【\s*(?:" + "|".join(_SPOKEN_EMOTIONS) + r")\s*】)",
     re.IGNORECASE,
@@ -254,10 +253,8 @@ _EMOTION_TAG_RE = re.compile(
 
 
 def strip_spoken_tags(text: str) -> str:
-    """Defense-in-depth TTS filter: skip [thinking] clauses and strip emotion/<think> tags."""
+    """Defense-in-depth TTS filter: strip emotion tags and <think>/<thinking> XML blocks."""
     if not text:
-        return ""
-    if _LEADING_THINKING_TAG_RE.match(text):
         return ""
     cleaned = _XML_THINK_RE.sub("", text)
     cleaned = _EMOTION_TAG_RE.sub("", cleaned)
@@ -3390,12 +3387,17 @@ def run_turn(
             outcome["reply"] = reply
             outcome["first_tok_ts"] = first_tok_ts
             outcome["err"] = err
-            if not cancel.cancelled and (err or not reply):
-                why = err or "empty reply"
-                log.error("[daemon] turn failed: %s", why)
-                msg = "抱歉，刚才没连上后台，请再试一次。"
-                events.post("error", source="turn", reason=why, text=msg)
-                clause_q.put(msg)
+            if not cancel.cancelled:
+                if err:
+                    log.error("[daemon] turn failed: %s", err)
+                    msg = "抱歉，刚才没连上后台，请再试一次。"
+                    events.post("error", source="turn", reason=err, text=msg)
+                    clause_q.put(msg)
+                elif not reply:
+                    log.error("[daemon] turn returned empty reply")
+                    msg = "刚才没收到回复，请再说一次。"
+                    events.post("error", source="turn", reason="empty reply", text=msg)
+                    clause_q.put(msg)
         finally:
             clause_q.put(None)
 

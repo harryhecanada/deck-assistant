@@ -515,13 +515,15 @@ impl HermesGatewayHarness {
     fn parse_gateway_event_for_session(
         frame: &Value,
         target_session_id: &str,
-        streamed_any_delta: &mut bool,
+        streamed_in_segment: &mut bool,
     ) -> Vec<HarnessEvent> {
+        let mut current_segment = None;
         let mut map = HashMap::new();
         Self::parse_gateway_event_for_session_with_map(
             frame,
             target_session_id,
-            streamed_any_delta,
+            &mut current_segment,
+            streamed_in_segment,
             &mut map,
         )
     }
@@ -529,7 +531,8 @@ impl HermesGatewayHarness {
     fn parse_gateway_event_for_session_with_map(
         frame: &Value,
         target_session_id: &str,
-        streamed_any_delta: &mut bool,
+        current_segment: &mut Option<i64>,
+        streamed_in_segment: &mut bool,
         server_req_to_approval_id: &mut HashMap<String, String>,
     ) -> Vec<HarnessEvent> {
         let Some((event_name, event_sid, payload)) = Self::extract_event_fields(frame) else {
@@ -553,6 +556,10 @@ impl HermesGatewayHarness {
 
         match event_name {
             "message.delta" => {
+                if payload.and_then(|p| p.get("text")).is_some_and(Value::is_null) {
+                    *streamed_in_segment = false;
+                    return vec![HarnessEvent::SegmentBoundary];
+                }
                 let Some(text) = payload
                     .and_then(|p| {
                         p.get("text")
@@ -563,10 +570,28 @@ impl HermesGatewayHarness {
                 else {
                     return Vec::new();
                 };
-                if !text.is_empty() {
-                    *streamed_any_delta = true;
+                let mut out = Vec::new();
+                if let Some(seg) = payload
+                    .and_then(|p| p.get("segment"))
+                    .and_then(Value::as_i64)
+                {
+                    if let Some(prev) = *current_segment {
+                        if seg != prev {
+                            *streamed_in_segment = false;
+                            out.push(HarnessEvent::SegmentBoundary);
+                        }
+                    }
+                    *current_segment = Some(seg);
                 }
-                vec![HarnessEvent::Delta(text.to_string())]
+                if !text.is_empty() {
+                    *streamed_in_segment = true;
+                    out.push(HarnessEvent::Delta(text.to_string()));
+                }
+                out
+            }
+            "message.interim" => {
+                *streamed_in_segment = false;
+                vec![HarnessEvent::SegmentBoundary]
             }
             "message.complete" => {
                 let status = payload
@@ -581,13 +606,13 @@ impl HermesGatewayHarness {
                     return vec![HarnessEvent::Error(msg)];
                 }
                 let mut out = Vec::new();
-                if !*streamed_any_delta {
+                if !*streamed_in_segment {
                     if let Some(text) = payload
                         .and_then(|p| p.get("text").or_else(|| p.get("content")))
                         .and_then(Value::as_str)
                     {
                         if !text.is_empty() {
-                            *streamed_any_delta = true;
+                            *streamed_in_segment = true;
                             out.push(HarnessEvent::Delta(text.to_string()));
                         }
                     }
@@ -608,7 +633,11 @@ impl HermesGatewayHarness {
             "request.cancel" | "approval.cancelled" => {
                 Self::parse_cancel_events(event_name, payload, server_req_to_approval_id)
             }
-            "tool.start" | "turn.error" => Self::parse_gateway_event(frame).into_iter().collect(),
+            "tool.start" => {
+                *streamed_in_segment = false;
+                Self::parse_gateway_event(frame).into_iter().collect()
+            }
+            "turn.error" => Self::parse_gateway_event(frame).into_iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -1001,7 +1030,8 @@ impl SessionHarness for HermesGatewayHarness {
 
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            let mut streamed_any_delta = false;
+            let mut current_segment = None;
+            let mut streamed_in_segment = false;
             let mut server_req_to_approval_id: HashMap<String, String> = HashMap::new();
             let mut pending_rpcs: HashMap<u64, oneshot::Sender<Result<Value, HarnessError>>> =
                 HashMap::new();
@@ -1035,7 +1065,8 @@ impl SessionHarness for HermesGatewayHarness {
                                     let events = Self::parse_gateway_event_for_session_with_map(
                                         &frame,
                                         &target_session_id,
-                                        &mut streamed_any_delta,
+                                        &mut current_segment,
+                                        &mut streamed_in_segment,
                                         &mut server_req_to_approval_id,
                                     );
                                     for ev in events {
@@ -1525,6 +1556,7 @@ mod tests {
 
     #[test]
     fn maps_request_cancel_srq_id_back_to_approval_request_id() {
+        let mut current_segment = None;
         let mut streamed = false;
         let mut map = HashMap::new();
         let approval_events = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
@@ -1539,6 +1571,7 @@ mod tests {
                 }
             }),
             "sid-1",
+            &mut current_segment,
             &mut streamed,
             &mut map,
         );
@@ -1555,6 +1588,7 @@ mod tests {
                 }
             }),
             "sid-1",
+            &mut current_segment,
             &mut streamed,
             &mut map,
         );
@@ -1565,6 +1599,195 @@ mod tests {
             }]
         );
         assert!(!map.contains_key("srq-42"));
+    }
+
+    #[test]
+    fn emits_segment_boundaries_and_ignores_reasoning_events() {
+        let mut current_segment = None;
+        let mut streamed = false;
+        let mut map = HashMap::new();
+
+        // message.delta with text: null -> SegmentBoundary
+        let null_events = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.delta",
+                    "session_id": "sid-1",
+                    "payload": { "text": null }
+                }
+            }),
+            "sid-1",
+            &mut current_segment,
+            &mut streamed,
+            &mut map,
+        );
+        assert_eq!(null_events, vec![HarnessEvent::SegmentBoundary]);
+        assert!(!streamed);
+
+        // message.interim -> SegmentBoundary
+        let interim_events = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.interim",
+                    "session_id": "sid-1",
+                    "payload": { "text": "Checking..." }
+                }
+            }),
+            "sid-1",
+            &mut current_segment,
+            &mut streamed,
+            &mut map,
+        );
+        assert_eq!(interim_events, vec![HarnessEvent::SegmentBoundary]);
+        assert!(!streamed);
+
+        // segment: 0 then segment: 1 -> SegmentBoundary emitted between them
+        let seg0 = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.delta",
+                    "session_id": "sid-1",
+                    "payload": { "segment": 0, "text": "First " }
+                }
+            }),
+            "sid-1",
+            &mut current_segment,
+            &mut streamed,
+            &mut map,
+        );
+        assert_eq!(seg0, vec![HarnessEvent::Delta("First ".into())]);
+        assert_eq!(current_segment, Some(0));
+        assert!(streamed);
+
+        let seg1 = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.delta",
+                    "session_id": "sid-1",
+                    "payload": { "segment": 1, "text": "Second" }
+                }
+            }),
+            "sid-1",
+            &mut current_segment,
+            &mut streamed,
+            &mut map,
+        );
+        assert_eq!(
+            seg1,
+            vec![
+                HarnessEvent::SegmentBoundary,
+                HarnessEvent::Delta("Second".into())
+            ]
+        );
+        assert_eq!(current_segment, Some(1));
+        assert!(streamed);
+
+        // reasoning/thinking events remain ignored
+        for ignored in ["reasoning.delta", "reasoning.available", "thinking.delta"] {
+            let evs = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {
+                        "type": ignored,
+                        "session_id": "sid-1",
+                        "payload": { "text": "hidden" }
+                    }
+                }),
+                "sid-1",
+                &mut current_segment,
+                &mut streamed,
+                &mut map,
+            );
+            assert!(evs.is_empty(), "expected {ignored} to be ignored");
+        }
+
+        // message.delta(segment: 0) -> message.interim -> tool.start -> message.complete(text: "final")
+        let mut seg = None;
+        let mut streamed_seg = false;
+        let mut id_map = HashMap::new();
+        let ev1 = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.delta",
+                    "session_id": "sid-1",
+                    "payload": { "segment": 0, "text": "Interim note" }
+                }
+            }),
+            "sid-1",
+            &mut seg,
+            &mut streamed_seg,
+            &mut id_map,
+        );
+        assert_eq!(ev1, vec![HarnessEvent::Delta("Interim note".into())]);
+        let ev2 = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.interim",
+                    "session_id": "sid-1",
+                    "payload": {}
+                }
+            }),
+            "sid-1",
+            &mut seg,
+            &mut streamed_seg,
+            &mut id_map,
+        );
+        assert_eq!(ev2, vec![HarnessEvent::SegmentBoundary]);
+        let ev3 = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "tool.start",
+                    "session_id": "sid-1",
+                    "payload": { "tool_name": "read_file", "args": {} }
+                }
+            }),
+            "sid-1",
+            &mut seg,
+            &mut streamed_seg,
+            &mut id_map,
+        );
+        assert_eq!(
+            ev3,
+            vec![HarnessEvent::ToolCall {
+                name: "read_file".into(),
+                args: json!({})
+            }]
+        );
+        assert!(!streamed_seg);
+        let ev4 = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.complete",
+                    "session_id": "sid-1",
+                    "payload": { "text": "final", "status": "complete" }
+                }
+            }),
+            "sid-1",
+            &mut seg,
+            &mut streamed_seg,
+            &mut id_map,
+        );
+        assert_eq!(
+            ev4,
+            vec![HarnessEvent::Delta("final".into()), HarnessEvent::Done]
+        );
     }
 
     #[test]

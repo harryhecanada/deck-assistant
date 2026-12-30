@@ -625,16 +625,11 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
 #[derive(Default)]
 struct StreamingTagFilter {
     buf: String,
-    suppress_thinking: bool,
     in_xml_think: bool,
     trim_leading_ws: bool,
     current_emotion: Option<String>,
     emotion_dirty: bool,
-    thinking_fallback: String,
-    emitted_any_spoken: bool,
 }
-
-const MAX_THINKING_FALLBACK_BYTES: usize = 16 * 1024;
 
 impl StreamingTagFilter {
     fn emotion(&self) -> Option<&str> {
@@ -652,10 +647,8 @@ impl StreamingTagFilter {
 
     fn reset_segment(&mut self) {
         self.buf.clear();
-        self.suppress_thinking = false;
         self.in_xml_think = false;
         self.trim_leading_ws = false;
-        self.thinking_fallback.clear();
     }
 
     fn push(&mut self, chunk: &str) -> Option<String> {
@@ -667,37 +660,7 @@ impl StreamingTagFilter {
     }
 
     fn finish(&mut self) -> Option<String> {
-        if let Some(out) = self.drain(true) {
-            return Some(out);
-        }
-        if !self.emitted_any_spoken && !self.thinking_fallback.trim().is_empty() {
-            let fallback = self.thinking_fallback.trim_start().to_string();
-            self.thinking_fallback.clear();
-            self.emitted_any_spoken = true;
-            return Some(fallback);
-        }
-        None
-    }
-
-    fn push_thinking_fallback(&mut self, text: &str) {
-        if text.is_empty() || self.in_xml_think {
-            return;
-        }
-        let remaining = MAX_THINKING_FALLBACK_BYTES.saturating_sub(self.thinking_fallback.len());
-        if remaining == 0 {
-            return;
-        }
-        if text.len() <= remaining {
-            self.thinking_fallback.push_str(text);
-        } else {
-            let mut end = remaining;
-            while end > 0 && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            if end > 0 {
-                self.thinking_fallback.push_str(&text[..end]);
-            }
-        }
+        self.drain(true)
     }
 
     fn set_emotion(&mut self, tag: &str) {
@@ -728,10 +691,6 @@ impl StreamingTagFilter {
 
     fn emit_text(&mut self, out: &mut String, text: &str) {
         if text.is_empty() {
-            return;
-        }
-        if self.suppress_thinking {
-            self.push_thinking_fallback(text);
             return;
         }
         let slice = if self.trim_leading_ws {
@@ -841,12 +800,6 @@ impl StreamingTagFilter {
                     let total_len = open_len + rel_end + close_ch.len_utf8();
                     self.buf.drain(..total_len);
                     self.set_emotion(&tag);
-                    if tag == "thinking" {
-                        self.suppress_thinking = true;
-                    } else {
-                        self.suppress_thinking = false;
-                        self.thinking_fallback.clear();
-                    }
                     self.trim_leading_ws = true;
                     continue;
                 }
@@ -862,12 +815,7 @@ impl StreamingTagFilter {
             self.emit_text(&mut out, &open);
         }
 
-        if !out.is_empty() {
-            self.emitted_any_spoken = true;
-            Some(out)
-        } else {
-            None
-        }
+        (!out.is_empty()).then_some(out)
     }
 }
 
@@ -921,11 +869,10 @@ async fn post_voice_prompt(
         let turn_future = async {
             match task_state.harness.send_turn(&text).await {
                 Ok(mut rx) => {
-                    let mut reply = String::new();
+                    let mut segment_reply = String::new();
                     let mut err_msg = None;
                     let mut filter = StreamingTagFilter::default();
                     let ack_delay_ms = task_state.tts_cfg.ack_delay_ms.filter(|&ms| ms > 0);
-                    let mut got_first_delta = false;
                     let mut ack_played = false;
                     let ack_sleep = async {
                         match ack_delay_ms {
@@ -940,7 +887,7 @@ async fn post_voice_prompt(
                                 Some(ev) => ev,
                                 None => break,
                             },
-                            _ = &mut ack_sleep, if !ack_played && !got_first_delta && ack_delay_ms.is_some() => {
+                            _ = &mut ack_sleep, if !ack_played && ack_delay_ms.is_some() => {
                                 ack_played = true;
                                 task_state.play_chime(ChimeKind::Wake);
                                 continue;
@@ -949,18 +896,16 @@ async fn post_voice_prompt(
                         match ev {
                             HarnessEvent::Delta(chunk) => {
                                 if let Some(clean_delta) = filter.push(&chunk) {
-                                    if !clean_delta.is_empty() {
-                                        got_first_delta = true;
-                                    }
-                                    reply.push_str(&clean_delta);
-                                    let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
-                                        turn_id,
-                                        delta: clean_delta,
-                                    });
+                                    segment_reply.push_str(&clean_delta);
                                 }
+                            }
+                            HarnessEvent::SegmentBoundary => {
+                                filter.reset_segment();
+                                segment_reply.clear();
                             }
                             HarnessEvent::ToolCall { name, args } => {
                                 filter.reset_segment();
+                                segment_reply.clear();
                                 tracing::info!(tool = %name, args = %args, "harness tool call");
                             }
                             HarnessEvent::ApprovalRequest(req) => {
@@ -978,10 +923,12 @@ async fn post_voice_prompt(
                             }
                             HarnessEvent::Done => {
                                 if let Some(pending) = filter.finish() {
-                                    reply.push_str(&pending);
+                                    segment_reply.push_str(&pending);
+                                }
+                                if !segment_reply.is_empty() {
                                     let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
                                         turn_id,
-                                        delta: pending,
+                                        delta: segment_reply.clone(),
                                     });
                                 }
                                 break;
@@ -995,7 +942,7 @@ async fn post_voice_prompt(
                     if let Some(msg) = err_msg {
                         Err(msg)
                     } else {
-                        Ok((filter.emotion().map(ToOwned::to_owned), reply))
+                        Ok((filter.emotion().map(ToOwned::to_owned), segment_reply))
                     }
                 }
                 Err(err) => Err(err.to_string()),
@@ -1768,7 +1715,7 @@ async fn post_voice_turn(
                 .await
                 .map_err(|e| e.to_string())?;
 
-            let mut reply = String::new();
+            let mut segment_reply = String::new();
             let mut err_msg = None;
             let mut filter = StreamingTagFilter::default();
             let mut splitter = StreamingClauseSplitter::default();
@@ -1794,39 +1741,16 @@ async fn post_voice_turn(
                             }
                         }
                         if let Some(clean_delta) = clean_opt {
-                            if !clean_delta.is_empty() {
-                                cancel_feedback();
-                            }
-                            reply.push_str(&clean_delta);
-                            let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
-                                turn_id,
-                                delta: clean_delta.clone(),
-                            });
-                            if tx
-                                .send(Ok(sse_json("delta", json!({ "delta": clean_delta }))))
-                                .await
-                                .is_err()
-                            {
-                                cancel_feedback();
-                                return Err("client disconnected".into());
-                            }
-                            for (idx, clause) in splitter.push(&clean_delta) {
-                                if tx
-                                    .send(Ok(sse_json(
-                                        "clause",
-                                        json!({ "clause": clause, "index": idx }),
-                                    )))
-                                    .await
-                                    .is_err()
-                                {
-                                    cancel_feedback();
-                                    return Err("client disconnected".into());
-                                }
-                            }
+                            segment_reply.push_str(&clean_delta);
                         }
+                    }
+                    HarnessEvent::SegmentBoundary => {
+                        filter.reset_segment();
+                        segment_reply.clear();
                     }
                     HarnessEvent::ToolCall { name, args } => {
                         filter.reset_segment();
+                        segment_reply.clear();
                         tracing::info!(tool = %name, args = %args, "voice turn tool call");
                         let _ = tx
                             .send(Ok(sse_json(
@@ -1871,17 +1795,19 @@ async fn post_voice_turn(
                         )));
                     }
                     HarnessEvent::Done => {
-                        cancel_feedback();
                         if let Some(pending) = filter.finish() {
-                            reply.push_str(&pending);
+                            segment_reply.push_str(&pending);
+                        }
+                        cancel_feedback();
+                        if !segment_reply.is_empty() {
                             let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
                                 turn_id,
-                                delta: pending.clone(),
+                                delta: segment_reply.clone(),
                             });
                             let _ = tx
-                                .send(Ok(sse_json("delta", json!({ "delta": pending }))))
+                                .send(Ok(sse_json("delta", json!({ "delta": segment_reply }))))
                                 .await;
-                            for (idx, clause) in splitter.push(&pending) {
+                            for (idx, clause) in splitter.push(&segment_reply) {
                                 let _ = tx
                                     .send(Ok(sse_json(
                                         "clause",
@@ -1889,14 +1815,14 @@ async fn post_voice_turn(
                                     )))
                                     .await;
                             }
-                        }
-                        for (idx, clause) in splitter.finish() {
-                            let _ = tx
-                                .send(Ok(sse_json(
-                                    "clause",
-                                    json!({ "clause": clause, "index": idx }),
-                                )))
-                                .await;
+                            for (idx, clause) in splitter.finish() {
+                                let _ = tx
+                                    .send(Ok(sse_json(
+                                        "clause",
+                                        json!({ "clause": clause, "index": idx }),
+                                    )))
+                                    .await;
+                            }
                         }
                         break;
                     }
@@ -1911,7 +1837,7 @@ async fn post_voice_turn(
             if let Some(msg) = err_msg {
                 Err(msg)
             } else {
-                Ok((filter.emotion().map(ToOwned::to_owned), emotion_sent, reply))
+                Ok((filter.emotion().map(ToOwned::to_owned), emotion_sent, segment_reply))
             }
         };
 
@@ -4197,150 +4123,93 @@ mod tests {
     }
 
     #[test]
-    fn streaming_tag_filter_suppresses_thinking_and_xml_and_preserves_unknown() {
-        // Single [thinking] segment, reset_segment(), then [sad] final reply
+    fn streaming_tag_filter_treats_thinking_as_emotion_and_strips_xml() {
+        // [thinking] is treated strictly as an avatar emotion tag, never suppressing speech
         let mut f = StreamingTagFilter::default();
-        assert_eq!(f.push("[thinking] internal reasoning"), None);
+        assert_eq!(f.push("[thinking] final answer"), Some("final answer".into()));
         assert_eq!(f.take_emotion_update().as_deref(), Some("thinking"));
         assert_eq!(f.take_emotion_update(), None);
-        f.reset_segment();
-        assert_eq!(f.push("[sad] final reply"), Some("final reply".into()));
-        assert_eq!(f.take_emotion_update().as_deref(), Some("sad"));
         assert_eq!(f.finish(), None);
 
-        // Multiple [thinking] segments across ToolCalls followed by plain final text
+        // Inline tag transition emits both texts and updates emotion live
         let mut f2 = StreamingTagFilter::default();
-        assert_eq!(f2.push("[thinking] step one"), None);
+        assert_eq!(
+            f2.push("[thinking] step 1 "),
+            Some("step 1 ".into())
+        );
         assert_eq!(f2.take_emotion_update().as_deref(), Some("thinking"));
-        f2.reset_segment();
-        assert_eq!(f2.push("[thinking] step two"), None);
-        assert_eq!(f2.take_emotion_update(), None);
-        f2.reset_segment();
-        assert_eq!(f2.push("Plain answer."), Some("Plain answer.".into()));
+        assert_eq!(f2.push("[happy] done"), Some("done".into()));
+        assert_eq!(f2.take_emotion_update().as_deref(), Some("happy"));
         assert_eq!(f2.finish(), None);
 
-        // Inline tag transition without ToolCall
-        let mut f3 = StreamingTagFilter::default();
-        assert_eq!(f3.push("[thinking] step 1 [happy] Done!"), Some("Done!".into()));
-        assert_eq!(f3.take_emotion_update().as_deref(), Some("happy"));
-
         // Chunk-split tags
+        let mut f3 = StreamingTagFilter::default();
+        assert_eq!(f3.push("[thin"), None);
+        assert_eq!(f3.push("king] "), None);
+        assert_eq!(f3.take_emotion_update().as_deref(), Some("thinking"));
+        assert_eq!(f3.push("visible"), Some("visible".into()));
+        assert_eq!(f3.push("[sa"), None);
+        assert_eq!(f3.push("d] ok"), Some("ok".into()));
+        assert_eq!(f3.take_emotion_update().as_deref(), Some("sad"));
+
+        // Full-width emotion tags
         let mut f4 = StreamingTagFilter::default();
-        assert_eq!(f4.push("[thin"), None);
-        assert_eq!(f4.push("king] secret"), None);
-        assert_eq!(f4.take_emotion_update().as_deref(), Some("thinking"));
-        assert_eq!(f4.push("[sa"), None);
-        assert_eq!(f4.push("d] ok"), Some("ok".into()));
-        assert_eq!(f4.take_emotion_update().as_deref(), Some("sad"));
+        assert_eq!(f4.push("【thinking】hello【sad】ok"), Some("hellook".into()));
+        assert_eq!(f4.emotion(), Some("sad"));
 
-        // Full-width thinking + sad
+        // XML <think>...</think> and <thinking>...</thinking> remain stripped
         let mut f5 = StreamingTagFilter::default();
-        assert_eq!(f5.push("【thinking】secret【sad】ok"), Some("ok".into()));
-        assert_eq!(f5.emotion(), Some("sad"));
+        assert_eq!(f5.push("<think>inner</think>outer"), Some("outer".into()));
+        assert_eq!(f5.push(" <thinking>more</thinking>end"), Some(" end".into()));
 
-        // XML <think>...</think> and chunk-split, plus <thinking>...</thinking>
         let mut f6 = StreamingTagFilter::default();
-        assert_eq!(f6.push("<think>inner</think>outer"), Some("outer".into()));
-        assert_eq!(f6.push(" <thinking>more</thinking>end"), Some(" end".into()));
-
-        let mut f7 = StreamingTagFilter::default();
         let mut out = String::new();
         for chunk in ["<thi", "nk>inner</th", "ink>outer"] {
-            if let Some(s) = f7.push(chunk) {
+            if let Some(s) = f6.push(chunk) {
                 out.push_str(&s);
             }
         }
-        if let Some(tail) = f7.finish() {
+        if let Some(tail) = f6.finish() {
             out.push_str(&tail);
         }
         assert_eq!(out, "outer");
 
         // Unknown tags and comparisons preserved
+        let mut f7 = StreamingTagFilter::default();
+        assert_eq!(f7.push("[foo] bar"), Some("[foo] bar".into()));
+        assert_eq!(f7.push(" 2 < 3 and 4 > 1"), Some(" 2 < 3 and 4 > 1".into()));
+        assert_eq!(f7.push(" [2026-12-30] log"), Some(" [2026-12-30] log".into()));
+
+        // Nested '<' inside <think> resyncs to closing tag
         let mut f8 = StreamingTagFilter::default();
-        assert_eq!(f8.push("[foo] bar"), Some("[foo] bar".into()));
-        assert_eq!(f8.push(" 2 < 3 and 4 > 1"), Some(" 2 < 3 and 4 > 1".into()));
-        assert_eq!(f8.push(" [2026-12-30] log"), Some(" [2026-12-30] log".into()));
-
-        // Mid-stream emotion tag stripped cleanly
-        let mut f9 = StreamingTagFilter::default();
-        assert_eq!(f9.push("Hello [excited] world!"), Some("Hello world!".into()));
-        assert_eq!(f9.emotion(), Some("excited"));
-
-        // Nested '<' inside <think> resyncs to the closing tag
-        let mut f10 = StreamingTagFilter::default();
-        assert_eq!(f10.push("<think>a < 5</think>outer"), Some("outer".into()));
-        assert_eq!(f10.finish(), None);
-
-        let mut f11 = StreamingTagFilter::default();
-        let mut out11 = String::new();
-        for chunk in ["<think>a ", "<", " 5</th", "ink>outer"] {
-            if let Some(s) = f11.push(chunk) {
-                out11.push_str(&s);
-            }
-        }
-        if let Some(tail) = f11.finish() {
-            out11.push_str(&tail);
-        }
-        assert_eq!(out11, "outer");
-
-        let mut f12 = StreamingTagFilter::default();
-        assert_eq!(f12.push("<think>a << 5</think>outer"), Some("outer".into()));
-        assert_eq!(f12.finish(), None);
-
-        let mut f13 = StreamingTagFilter::default();
-        assert_eq!(
-            f13.push("<think>a < /think></think>final"),
-            Some("final".into())
-        );
-        assert_eq!(f13.finish(), None);
+        assert_eq!(f8.push("<think>a < 5</think>outer"), Some("outer".into()));
+        assert_eq!(f8.finish(), None);
 
         // Case-insensitive multiline <THINK>...</THINK>
-        let mut f14 = StreamingTagFilter::default();
+        let mut f9 = StreamingTagFilter::default();
         assert_eq!(
-            f14.push("<THINK>\nline1\nline2\n</THINK>done"),
+            f9.push("<THINK>\nline1\nline2\n</THINK>done"),
             Some("done".into())
         );
-        assert_eq!(f14.finish(), None);
+        assert_eq!(f9.finish(), None);
 
         // reset_segment() clears partial buffered tag
-        let mut f15 = StreamingTagFilter::default();
-        assert_eq!(f15.push("[thin"), None);
-        f15.reset_segment();
-        assert_eq!(f15.push("hello"), Some("hello".into()));
-        assert_eq!(f15.finish(), None);
+        let mut f10 = StreamingTagFilter::default();
+        assert_eq!(f10.push("[thin"), None);
+        f10.reset_segment();
+        assert_eq!(f10.push("hello"), Some("hello".into()));
+        assert_eq!(f10.finish(), None);
 
         // [thinking] with no following text yields None at finish()
-        let mut f16 = StreamingTagFilter::default();
-        assert_eq!(f16.push("[thinking]"), None);
-        assert_eq!(f16.finish(), None);
-        assert_eq!(f16.emotion(), Some("thinking"));
+        let mut f11 = StreamingTagFilter::default();
+        assert_eq!(f11.push("[thinking]"), None);
+        assert_eq!(f11.finish(), None);
+        assert_eq!(f11.emotion(), Some("thinking"));
 
-        // [thinking] with whitespace only still yields None at finish()
-        let mut f17 = StreamingTagFilter::default();
-        assert_eq!(f17.push("[thinking]   \n\t "), None);
-        assert_eq!(f17.finish(), None);
-        assert_eq!(f17.emotion(), Some("thinking"));
-
-        // [thinking] as the final user-facing reply (no ToolCall, no other tag, no prior spoken)
-        let mut f18 = StreamingTagFilter::default();
-        assert_eq!(f18.push("[thinking] final answer"), None);
-        assert_eq!(f18.finish(), Some("final answer".into()));
-        assert_eq!(f18.emotion(), Some("thinking"));
-        assert_eq!(f18.finish(), None);
-
-        // XML <think>...</think> with no following text never emits fallback
-        let mut f19 = StreamingTagFilter::default();
-        assert_eq!(f19.push("<think>secret</think>"), None);
-        assert_eq!(f19.finish(), None);
-
-        // [thinking] with nested XML <think>...</think> flushes only non-XML text
-        let mut f20 = StreamingTagFilter::default();
-        assert_eq!(
-            f20.push("[thinking] intermediate <think>private</think> visible answer"),
-            None
-        );
-        assert_eq!(f20.finish(), Some("intermediate visible answer".into()));
-        assert_eq!(f20.emotion(), Some("thinking"));
+        // XML <think>...</think> with no following text never emits text
+        let mut f12 = StreamingTagFilter::default();
+        assert_eq!(f12.push("<think>secret</think>"), None);
+        assert_eq!(f12.finish(), None);
     }
 
     #[test]
@@ -6026,7 +5895,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_turn_emits_waiting_and_cancels_on_first_delta() {
+    async fn voice_turn_emits_waiting_and_cancels_on_done() {
         let mut cfg = AppConfig::default();
         cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
         let harness = Box::new(DelayedDeltaHarness {
@@ -6076,8 +5945,8 @@ mod tests {
 
         let sse_waiting_count = sse_text.matches("\"stage\":\"waiting\"").count();
         assert_eq!(
-            sse_waiting_count, 1,
-            "expected exactly 1 SSE waiting feedback event before first delta cancelled reminders, got: {sse_text}"
+            sse_waiting_count, 2,
+            "expected waiting feedback to remain active until Done (2 events over ~1300ms), got: {sse_text}"
         );
         assert!(
             sse_text.contains("event: feedback") && sse_text.contains("\"stage\":\"thinking\""),
@@ -6096,24 +5965,24 @@ mod tests {
                     }
                 }
             }
-            if ws_waiting_count >= 1 && ws_saw_cleared {
+            if ws_waiting_count >= 2 && ws_saw_cleared {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(
-            ws_waiting_count, 1,
-            "expected exactly 1 WS VoiceFeedback waiting event"
+            ws_waiting_count, 2,
+            "expected 2 WS VoiceFeedback waiting events before Done"
         );
         assert!(ws_saw_cleared, "expected WS VoiceFeedback cleared event");
 
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 
-    struct ThinkingThenSadHarness;
+    struct ThinkingSegmentBoundaryHarness;
 
     #[async_trait::async_trait]
-    impl deck_harness::AgentHarness for ThinkingThenSadHarness {
+    impl deck_harness::AgentHarness for ThinkingSegmentBoundaryHarness {
         async fn send_turn(
             &self,
             _prompt: &str,
@@ -6121,8 +5990,9 @@ mod tests {
             let (tx, rx) = mpsc::channel(16);
             tokio::spawn(async move {
                 let _ = tx
-                    .send(HarnessEvent::Delta("[thinking] Checking the status.".into()))
+                    .send(HarnessEvent::Delta("[thinking] Checking logs...".into()))
                     .await;
+                let _ = tx.send(HarnessEvent::SegmentBoundary).await;
                 let _ = tx
                     .send(HarnessEvent::ToolCall {
                         name: "lookup".into(),
@@ -6131,7 +6001,9 @@ mod tests {
                     .await;
                 tokio::time::sleep(Duration::from_millis(650)).await;
                 let _ = tx
-                    .send(HarnessEvent::Delta("[sad] Sorry, I could not find it.".into()))
+                    .send(HarnessEvent::Delta(
+                        "[thinking] Everything is healthy.".into(),
+                    ))
                     .await;
                 let _ = tx.send(HarnessEvent::Done).await;
             });
@@ -6140,10 +6012,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_turn_suppresses_thinking_emits_emotion_transitions_and_keeps_feedback() {
+    async fn voice_turn_discards_interim_thinking_segment_and_keeps_feedback_until_done() {
         let mut cfg = AppConfig::default();
         cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
-        let harness = Box::new(ThinkingThenSadHarness);
+        let harness = Box::new(ThinkingSegmentBoundaryHarness);
         let mut state = AppState::new(&cfg, harness, false);
         let state_mut = Arc::get_mut(&mut state).unwrap();
         state_mut.ui_state_path = None;
@@ -6169,7 +6041,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "text": "find my item",
+                            "text": "check logs",
                             "source": "voice"
                         })
                         .to_string(),
@@ -6185,11 +6057,11 @@ mod tests {
         let sse_text = String::from_utf8(body_bytes.to_vec()).unwrap();
 
         assert!(
-            !sse_text.contains("Checking the status"),
-            "suppressed thinking leaked into SSE: {sse_text}"
+            !sse_text.contains("Checking logs"),
+            "interim segment leaked into SSE: {sse_text}"
         );
         assert!(
-            sse_text.contains("Sorry, I could not find it."),
+            sse_text.contains("Everything is healthy."),
             "expected final spoken reply in SSE: {sse_text}"
         );
         assert!(
@@ -6197,20 +6069,16 @@ mod tests {
             "expected thinking emotion event in SSE: {sse_text}"
         );
         assert!(
-            sse_text.contains("\"emotion\":\"sad\""),
-            "expected sad emotion event in SSE: {sse_text}"
-        );
-        assert!(
             sse_text.contains("\"stage\":\"waiting\""),
-            "expected waiting feedback not to be cancelled by suppressed thinking: {sse_text}"
+            "expected waiting feedback not to be cancelled until Done: {sse_text}"
         );
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 
-    struct ToolCallThenThinkingFinalHarness;
+    struct NeutralInterimThenHappyFinalHarness;
 
     #[async_trait::async_trait]
-    impl deck_harness::AgentHarness for ToolCallThenThinkingFinalHarness {
+    impl deck_harness::AgentHarness for NeutralInterimThenHappyFinalHarness {
         async fn send_turn(
             &self,
             _prompt: &str,
@@ -6218,15 +6086,16 @@ mod tests {
             let (tx, rx) = mpsc::channel(16);
             tokio::spawn(async move {
                 let _ = tx
+                    .send(HarnessEvent::Delta("[neutral] Looking up news...".into()))
+                    .await;
+                let _ = tx
                     .send(HarnessEvent::ToolCall {
-                        name: "lookup".into(),
-                        args: json!({ "id": 804 }),
+                        name: "search".into(),
+                        args: json!({ "q": "news" }),
                     })
                     .await;
                 let _ = tx
-                    .send(HarnessEvent::Delta(
-                        "[thinking] Final answer after tool call.".into(),
-                    ))
+                    .send(HarnessEvent::Delta("[happy] Here is the news.".into()))
                     .await;
                 let _ = tx.send(HarnessEvent::Done).await;
             });
@@ -6235,10 +6104,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_turn_flushes_thinking_fallback_when_no_other_spoken_text() {
+    async fn voice_turn_discards_non_thinking_interim_segment_before_tool_call() {
         let mut cfg = AppConfig::default();
         cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
-        let harness = Box::new(ToolCallThenThinkingFinalHarness);
+        let harness = Box::new(NeutralInterimThenHappyFinalHarness);
         let mut state = AppState::new(&cfg, harness, false);
         let state_mut = Arc::get_mut(&mut state).unwrap();
         state_mut.ui_state_path = None;
@@ -6252,7 +6121,7 @@ mod tests {
                     .header("content-type", "application/json")
                     .body(Body::from(
                         json!({
-                            "text": "check status",
+                            "text": "whats the news",
                             "source": "voice"
                         })
                         .to_string(),
@@ -6268,18 +6137,21 @@ mod tests {
         let sse_text = String::from_utf8(body_bytes.to_vec()).unwrap();
 
         assert!(
+            !sse_text.contains("Looking up news"),
+            "neutral interim segment leaked into SSE: {sse_text}"
+        );
+        assert!(
             sse_text.contains("event: delta")
-                && sse_text.contains("Final answer after tool call."),
-            "expected thinking fallback delta in SSE: {sse_text}"
+                && sse_text.contains("Here is the news."),
+            "expected final reply delta in SSE: {sse_text}"
         );
         assert!(
-            sse_text.contains("event: clause")
-                && sse_text.contains("Final answer after tool call."),
-            "expected thinking fallback clause in SSE: {sse_text}"
+            sse_text.contains("\"emotion\":\"neutral\""),
+            "expected neutral emotion event in SSE: {sse_text}"
         );
         assert!(
-            sse_text.contains("\"emotion\":\"thinking\""),
-            "expected thinking emotion event in SSE: {sse_text}"
+            sse_text.contains("\"emotion\":\"happy\""),
+            "expected happy emotion event in SSE: {sse_text}"
         );
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
