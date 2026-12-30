@@ -143,6 +143,66 @@ impl HarnessRegistry {
     }
 }
 
+pub struct MultiHarness {
+    harnesses: Vec<(String, Box<dyn AgentHarness>)>,
+}
+
+impl MultiHarness {
+    pub fn new(harnesses: Vec<(String, Box<dyn AgentHarness>)>) -> Self {
+        Self { harnesses }
+    }
+
+    pub fn by_kind(&self, kind: &str) -> Option<&dyn AgentHarness> {
+        self.harnesses
+            .iter()
+            .find(|(k, _)| k == kind)
+            .map(|(_, h)| h.as_ref())
+    }
+
+    pub fn kinds(&self) -> Vec<&str> {
+        self.harnesses.iter().map(|(k, _)| k.as_str()).collect()
+    }
+}
+
+#[async_trait]
+impl AgentHarness for MultiHarness {
+    async fn send_turn(&self, prompt: &str) -> Result<mpsc::Receiver<HarnessEvent>, HarnessError> {
+        let mut last_err = None;
+        for (kind, harness) in &self.harnesses {
+            match harness.send_turn(prompt).await {
+                Ok(rx) => return Ok(rx),
+                Err(err) => {
+                    tracing::warn!(
+                        kind = %kind,
+                        error = %err,
+                        "harness send_turn failed; trying fallback"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            HarnessError::Config("no harnesses configured in MultiHarness".into())
+        }))
+    }
+
+    fn capabilities(&self) -> HarnessCapabilities {
+        let Some((_, primary)) = self.harnesses.first() else {
+            return HarnessCapabilities::default();
+        };
+        let mut caps = primary.capabilities();
+        caps.sessions =
+            caps.sessions || self.harnesses.iter().any(|(_, h)| h.capabilities().sessions);
+        caps
+    }
+
+    fn as_session_harness(&self) -> Option<&dyn SessionHarness> {
+        self.harnesses
+            .iter()
+            .find_map(|(_, h)| h.as_session_harness())
+    }
+}
+
 pub fn harness_kind_key(kind: HarnessKind) -> &'static str {
     match kind {
         HarnessKind::StdioCli => "stdio_cli",
@@ -152,8 +212,26 @@ pub fn harness_kind_key(kind: HarnessKind) -> &'static str {
     }
 }
 
+pub fn build_harness_with_registry(
+    cfg: &HarnessConfig,
+    registry: &HarnessRegistry,
+) -> Result<Box<dyn AgentHarness>, HarnessError> {
+    let kinds = cfg.effective_kinds();
+    if kinds.len() == 1 {
+        return registry.build(harness_kind_key(kinds[0]), cfg);
+    }
+    let mut harnesses = Vec::with_capacity(kinds.len());
+    for kind in kinds {
+        let key = harness_kind_key(kind);
+        let harness = registry.build(key, cfg)?;
+        harnesses.push((key.to_string(), harness));
+    }
+    Ok(Box::new(MultiHarness::new(harnesses)))
+}
+
 pub fn build_harness(cfg: &HarnessConfig) -> Result<Box<dyn AgentHarness>, HarnessError> {
-    adapters::build_default_registry().build(harness_kind_key(cfg.kind), cfg)
+    let registry = adapters::build_default_registry();
+    build_harness_with_registry(cfg, &registry)
 }
 
 #[cfg(test)]
@@ -209,5 +287,185 @@ mod tests {
                 "stdio_cli"
             ]
         );
+    }
+
+    struct NamedMockHarness {
+        label: &'static str,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl AgentHarness for NamedMockHarness {
+        async fn send_turn(
+            &self,
+            prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, HarnessError> {
+            if self.fail {
+                return Err(HarnessError::Protocol(format!("{} failed", self.label)));
+            }
+            let (tx, rx) = mpsc::channel(4);
+            let _ = tx
+                .send(HarnessEvent::Delta(format!("{}:{prompt}", self.label)))
+                .await;
+            let _ = tx.send(HarnessEvent::Done).await;
+            Ok(rx)
+        }
+    }
+
+    struct MockSessionHarness;
+
+    #[async_trait]
+    impl AgentHarness for MockSessionHarness {
+        async fn send_turn(
+            &self,
+            prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, HarnessError> {
+            let (tx, rx) = mpsc::channel(4);
+            let _ = tx
+                .send(HarnessEvent::Delta(format!("session:{prompt}")))
+                .await;
+            let _ = tx.send(HarnessEvent::Done).await;
+            Ok(rx)
+        }
+
+        fn capabilities(&self) -> HarnessCapabilities {
+            HarnessCapabilities {
+                streaming: true,
+                sessions: true,
+                ..HarnessCapabilities::default()
+            }
+        }
+
+        fn as_session_harness(&self) -> Option<&dyn SessionHarness> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl SessionHarness for MockSessionHarness {
+        async fn create_session(
+            &self,
+            opts: SessionCreateOpts,
+        ) -> Result<SessionInfo, HarnessError> {
+            Ok(SessionInfo {
+                session_id: "s1".into(),
+                state: "idle".into(),
+                created_at_ms: None,
+                title: opts.title,
+            })
+        }
+
+        async fn submit_turn(
+            &self,
+            req: TurnRequest,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, HarnessError> {
+            self.send_turn(&req.prompt).await
+        }
+
+        async fn interrupt(&self, _session_id: &str) -> Result<(), HarnessError> {
+            Ok(())
+        }
+
+        async fn list_sessions(&self) -> Result<Vec<SessionInfo>, HarnessError> {
+            Ok(Vec::new())
+        }
+
+        async fn close_session(&self, _session_id: &str) -> Result<(), HarnessError> {
+            Ok(())
+        }
+    }
+
+    async fn collect_events(mut rx: mpsc::Receiver<HarnessEvent>) -> Vec<HarnessEvent> {
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn multi_harness_uses_primary_when_it_succeeds() {
+        let multi = MultiHarness::new(vec![
+            (
+                "hermes_gateway".into(),
+                Box::new(NamedMockHarness {
+                    label: "primary",
+                    fail: false,
+                }),
+            ),
+            (
+                "stdio_cli".into(),
+                Box::new(NamedMockHarness {
+                    label: "fallback",
+                    fail: false,
+                }),
+            ),
+        ]);
+
+        let events = collect_events(multi.send_turn("hi").await.unwrap()).await;
+        assert_eq!(
+            events,
+            vec![HarnessEvent::Delta("primary:hi".into()), HarnessEvent::Done]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_harness_falls_back_when_primary_fails() {
+        let mut registry = HarnessRegistry::new();
+        registry.register(
+            "hermes_gateway",
+            Arc::new(|_cfg| {
+                Ok(Box::new(NamedMockHarness {
+                    label: "hermes",
+                    fail: true,
+                }))
+            }),
+        );
+        registry.register(
+            "stdio_cli",
+            Arc::new(|_cfg| {
+                Ok(Box::new(NamedMockHarness {
+                    label: "stdio",
+                    fail: false,
+                }))
+            }),
+        );
+
+        let mut cfg = HarnessConfig::default();
+        cfg.kind = HarnessKind::HermesGateway;
+        cfg.kinds = vec![HarnessKind::HermesGateway, HarnessKind::StdioCli];
+
+        let harness = build_harness_with_registry(&cfg, &registry).unwrap();
+        let events = collect_events(harness.send_turn("hi").await.unwrap()).await;
+        assert_eq!(
+            events,
+            vec![HarnessEvent::Delta("stdio:hi".into()), HarnessEvent::Done]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_harness_finds_session_harness_and_by_kind() {
+        let multi = MultiHarness::new(vec![
+            ("stdio_cli".into(), Box::new(MockHarness)),
+            ("hermes_gateway".into(), Box::new(MockSessionHarness)),
+        ]);
+
+        assert_eq!(multi.kinds(), vec!["stdio_cli", "hermes_gateway"]);
+        assert!(multi.by_kind("stdio_cli").is_some());
+        assert!(multi.by_kind("hermes_gateway").is_some());
+        assert!(multi.by_kind("openai_compat").is_none());
+        assert!(multi.capabilities().sessions);
+        assert!(multi.as_session_harness().is_some());
+
+        let info = multi
+            .as_session_harness()
+            .unwrap()
+            .create_session(SessionCreateOpts {
+                title: Some("test".into()),
+                ..SessionCreateOpts::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(info.session_id, "s1");
     }
 }

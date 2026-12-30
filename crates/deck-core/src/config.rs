@@ -134,10 +134,97 @@ pub enum HarnessKind {
     HermesGateway,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum KindOrKinds {
+    Single(HarnessKind),
+    Multiple(Vec<HarnessKind>),
+}
+
+#[derive(Deserialize)]
 #[serde(default)]
+struct RawHarnessConfig {
+    kind: KindOrKinds,
+    kinds: Vec<HarnessKind>,
+    command: Option<String>,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    api_key_env: Option<String>,
+    system_prompt: Option<String>,
+    fast_turn_timeout_ms: u64,
+    background_delegation: bool,
+    hermes_home: Option<String>,
+    session_idle_secs: Option<u64>,
+    adapter_options: BTreeMap<String, toml::Value>,
+}
+
+impl Default for RawHarnessConfig {
+    fn default() -> Self {
+        let d = HarnessConfig::default();
+        Self {
+            kind: KindOrKinds::Single(d.kind),
+            kinds: d.kinds,
+            command: d.command,
+            args: d.args,
+            env: d.env,
+            base_url: d.base_url,
+            model: d.model,
+            api_key_env: d.api_key_env,
+            system_prompt: d.system_prompt,
+            fast_turn_timeout_ms: d.fast_turn_timeout_ms,
+            background_delegation: d.background_delegation,
+            hermes_home: d.hermes_home,
+            session_idle_secs: d.session_idle_secs,
+            adapter_options: d.adapter_options,
+        }
+    }
+}
+
+impl TryFrom<RawHarnessConfig> for HarnessConfig {
+    type Error = &'static str;
+
+    fn try_from(raw: RawHarnessConfig) -> Result<Self, Self::Error> {
+        let (kind, kinds) = match raw.kind {
+            KindOrKinds::Single(k) => {
+                if raw.kinds.is_empty() {
+                    (k, Vec::new())
+                } else {
+                    (raw.kinds[0], raw.kinds)
+                }
+            }
+            KindOrKinds::Multiple(list) => {
+                let first = *list.first().ok_or("harness.kind array cannot be empty")?;
+                let kinds = if list.len() > 1 { list } else { Vec::new() };
+                (first, kinds)
+            }
+        };
+        Ok(Self {
+            kind,
+            kinds,
+            command: raw.command,
+            args: raw.args,
+            env: raw.env,
+            base_url: raw.base_url,
+            model: raw.model,
+            api_key_env: raw.api_key_env,
+            system_prompt: raw.system_prompt,
+            fast_turn_timeout_ms: raw.fast_turn_timeout_ms,
+            background_delegation: raw.background_delegation,
+            hermes_home: raw.hermes_home,
+            session_idle_secs: raw.session_idle_secs,
+            adapter_options: raw.adapter_options,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(try_from = "RawHarnessConfig")]
 pub struct HarnessConfig {
     pub kind: HarnessKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<HarnessKind>,
     pub command: Option<String>,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
@@ -155,10 +242,21 @@ pub struct HarnessConfig {
     pub adapter_options: BTreeMap<String, toml::Value>,
 }
 
+impl HarnessConfig {
+    pub fn effective_kinds(&self) -> Vec<HarnessKind> {
+        if self.kinds.is_empty() {
+            vec![self.kind]
+        } else {
+            self.kinds.clone()
+        }
+    }
+}
+
 impl Default for HarnessConfig {
     fn default() -> Self {
         Self {
             kind: HarnessKind::StdioCli,
+            kinds: Vec::new(),
             command: Some("cat".into()),
             args: Vec::new(),
             env: BTreeMap::new(),
@@ -301,5 +399,41 @@ surface = "voice-live"
                 .and_then(|v| v.as_str()),
             Some("voice-live")
         );
+    }
+
+    #[test]
+    fn parses_single_and_multiple_harness_kinds() {
+        let single = AppConfig::from_toml_str("[harness]\nkind = \"stdio_cli\"\n").unwrap();
+        assert_eq!(single.harness.kind, HarnessKind::StdioCli);
+        assert!(single.harness.kinds.is_empty());
+        assert_eq!(
+            single.harness.effective_kinds(),
+            vec![HarnessKind::StdioCli]
+        );
+        let serialized_single = toml::to_string(&single.harness).unwrap();
+        assert!(serialized_single.contains("kind = \"stdio_cli\""));
+        assert!(!serialized_single.contains("kinds ="));
+
+        let multi = AppConfig::from_toml_str(
+            "[harness]\nkind = [\"hermes_gateway\", \"stdio_cli\"]\n",
+        )
+        .unwrap();
+        assert_eq!(multi.harness.kind, HarnessKind::HermesGateway);
+        assert_eq!(
+            multi.harness.effective_kinds(),
+            vec![HarnessKind::HermesGateway, HarnessKind::StdioCli]
+        );
+
+        let explicit_kinds = AppConfig::from_toml_str(
+            "[harness]\nkinds = [\"hermes_gateway\", \"stdio_cli\"]\n",
+        )
+        .unwrap();
+        assert_eq!(explicit_kinds.harness.kind, HarnessKind::HermesGateway);
+        assert_eq!(
+            explicit_kinds.harness.effective_kinds(),
+            vec![HarnessKind::HermesGateway, HarnessKind::StdioCli]
+        );
+
+        assert!(AppConfig::from_toml_str("[harness]\nkind = []\n").is_err());
     }
 }
