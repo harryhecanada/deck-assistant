@@ -369,7 +369,7 @@ pub fn resolve_audio_params(settings: &AudioSettings) -> ResolvedAudioParams {
     let barge_in = BargeInParams {
         enabled: clamped.barge_in_enabled,
         sensitivity_pct: clamped.barge_in_sensitivity_pct,
-        barge_in_rms: 0.16 - 0.12 * bs,
+        barge_in_rms: 0.060 - 0.054 * bs,
         barge_in_chunks: (20.0 - 14.0 * bs).round() as usize,
     };
 
@@ -983,7 +983,7 @@ touch_file = "/run/user/1000/huahua-touch"
         assert!((p0.wake.min_rms - 0.005).abs() < 1e-6);
         assert!((p0.wake.loose_threshold - 0.05).abs() < 1e-6);
         assert!((p0.wake.loose_score - 2.6).abs() < 1e-6);
-        assert!((p0.barge_in.barge_in_rms - 0.16).abs() < 1e-6);
+        assert!((p0.barge_in.barge_in_rms - 0.060).abs() < 1e-6);
         assert_eq!(p0.barge_in.barge_in_chunks, 20);
         assert_eq!(p0.vad.hangover_ms, 450);
         assert_eq!(p0.asr_prompt, "花花，开灯");
@@ -1003,7 +1003,7 @@ touch_file = "/run/user/1000/huahua-touch"
         assert!((p100.wake.loose_threshold - 0.015).abs() < 1e-6);
         assert!((p100.wake.loose_score - 4.0).abs() < 1e-6);
         assert!(!p100.barge_in.enabled);
-        assert!((p100.barge_in.barge_in_rms - 0.04).abs() < 1e-6);
+        assert!((p100.barge_in.barge_in_rms - 0.006).abs() < 1e-6);
         assert_eq!(p100.barge_in.barge_in_chunks, 6);
         assert_eq!(p100.vad.hangover_ms, 1234);
 
