@@ -24,6 +24,8 @@ pub struct AppConfig {
     pub harness: HarnessConfig,
     pub session: SessionConfig,
     pub ipc: IpcConfig,
+    pub web: WebConfig,
+    pub home_assistant: HomeAssistantConfig,
 }
 
 impl Default for AppConfig {
@@ -34,6 +36,8 @@ impl Default for AppConfig {
             harness: HarnessConfig::default(),
             session: SessionConfig::default(),
             ipc: IpcConfig::default(),
+            web: WebConfig::default(),
+            home_assistant: HomeAssistantConfig::default(),
         }
     }
 }
@@ -55,6 +59,7 @@ impl AppConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AudioConfig {
+    pub backend: String,
     pub device: String,
     pub sample_rate: u32,
     pub channels: u16,
@@ -66,6 +71,7 @@ pub struct AudioConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
+            backend: "auto".into(),
             device: "default".into(),
             sample_rate: 16_000,
             channels: 1,
@@ -173,6 +179,27 @@ impl Default for IpcConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WebConfig {
+    pub bind: String,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            bind: "0.0.0.0:8930".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct HomeAssistantConfig {
+    pub url: Option<String>,
+    pub token: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +208,7 @@ mod tests {
     fn parses_default_config_toml() {
         let raw = include_str!("../../../config/default.toml");
         let cfg = AppConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.audio.backend, "auto");
         assert_eq!(cfg.audio.device, "default");
         assert_eq!(cfg.audio.sample_rate, 16_000);
         assert_eq!(cfg.audio.channels, 1);
@@ -189,5 +217,6 @@ mod tests {
         assert_eq!(cfg.harness.kind, HarnessKind::StdioCli);
         assert!(cfg.harness.background_delegation);
         assert_eq!(cfg.session.default_exit_mode, "gamescope");
+        assert_eq!(cfg.web.bind, "0.0.0.0:8930");
     }
 }

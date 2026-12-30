@@ -6,8 +6,7 @@ After=deck-assistant-voice.service
 [Service]
 Type=simple
 Environment=DECK_ASSISTANT_SESSION=1
-# Phase 4 replaces this placeholder compositor launch with the fullscreen assistant UI.
-ExecStart=/usr/bin/gamescope -W 1280 -H 800 -f -- /usr/bin/deck-assistant status
+ExecStart=/usr/bin/gamescope -W 1280 -H 800 -f -- /usr/bin/firefox --kiosk http://127.0.0.1:8930
 Restart=on-failure
 RestartSec=2
 

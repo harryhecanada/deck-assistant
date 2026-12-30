@@ -1,0 +1,983 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Deck Assistant</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-grad-1: #131b2b;
+    --bg-grad-2: #0a0d14;
+    --glass: rgba(255, 255, 255, 0.06);
+    --glass-strong: rgba(255, 255, 255, 0.11);
+    --border: rgba(255, 255, 255, 0.10);
+    --text: #f3f6fc;
+    --muted: #9aa7bd;
+    --accent: #5cb8ff;
+    --accent-2: #8a7dff;
+    --warm: #ffbe5c;
+    --ok: #3ddc97;
+    --warn: #ffbe5c;
+    --danger: #ff5d73;
+    --radius: 20px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 18% 15%, var(--bg-grad-1), var(--bg-grad-2) 70%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Oxygen, Ubuntu, sans-serif;
+  }
+  body.night-mode::after {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 900;
+    background: rgba(18, 8, 2, 0.45);
+  }
+  button, input, select { font: inherit; color: inherit; }
+  button {
+    min-height: 48px; min-width: 48px; border-radius: 14px; border: 1px solid var(--border);
+    background: var(--glass); color: var(--text); cursor: pointer;
+    padding: 0 16px; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    transition: background 0.15s ease, transform 0.1s ease, border-color 0.15s ease;
+  }
+  button:hover { background: var(--glass-strong); }
+  button:active { transform: scale(0.97); }
+  button:focus-visible, .focusable.gp-focus {
+    outline: 3px solid var(--accent); outline-offset: 2px;
+  }
+  button.primary { background: linear-gradient(135deg, #2d7ff9, #6b5bff); border-color: transparent; font-weight: 600; }
+  button.danger { background: rgba(255, 93, 115, 0.22); border-color: rgba(255, 93, 115, 0.5); color: #ffd4db; }
+  button.active { background: rgba(92, 184, 255, 0.22); border-color: rgba(92, 184, 255, 0.6); }
+
+  .app {
+    display: grid; grid-template-rows: 68px 54px 1fr 82px;
+    height: 100vh; width: 100vw; padding: 10px 18px 12px; gap: 10px;
+  }
+
+  /* Top Status Bar */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--glass); border: 1px solid var(--border); border-radius: 18px;
+    padding: 0 14px; backdrop-filter: blur(14px);
+  }
+  .top-left, .top-right { display: flex; align-items: center; gap: 10px; }
+  .top-clock { font-size: 22px; font-weight: 700; letter-spacing: 0.5px; }
+  .top-date { font-size: 14px; color: var(--muted); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    padding: 6px 12px; border-radius: 999px; background: rgba(255,255,255,0.07);
+    border: 1px solid var(--border); font-size: 13px; white-space: nowrap;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); display: inline-block; }
+  .dot.silent, .dot.warn { background: var(--warn); }
+  .dot.stalled, .dot.unavailable { background: var(--danger); }
+  .mini-meter { width: 42px; height: 8px; border-radius: 4px; background: rgba(255,255,255,0.12); overflow: hidden; }
+  .mini-meter-fill { height: 100%; width: 4%; background: linear-gradient(90deg, var(--ok), var(--accent)); transition: width 0.08s linear; }
+  .top-btn { min-height: 44px; min-width: 44px; padding: 0 12px; font-size: 13px; font-weight: 600; border-radius: 12px; }
+
+  /* Tabs */
+  .tabs { display: flex; gap: 10px; align-items: center; }
+  .tab-btn {
+    flex: 1; min-height: 48px; border-radius: 14px; font-size: 15px; font-weight: 600;
+    background: var(--glass); border: 1px solid var(--border); color: var(--muted);
+  }
+  .tab-btn.active {
+    background: rgba(92, 184, 255, 0.18); border-color: rgba(92, 184, 255, 0.55); color: var(--text);
+  }
+
+  /* Main View */
+  .main { position: relative; overflow: hidden; }
+  .view {
+    display: none; height: 100%; width: 100%; overflow-y: auto; padding-right: 2px;
+    scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.2) transparent;
+  }
+  .view.active { display: block; }
+
+  .card {
+    background: var(--glass); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 16px; backdrop-filter: blur(12px);
+  }
+  .card-title {
+    font-size: 13px; text-transform: uppercase; letter-spacing: 0.9px;
+    color: var(--muted); margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center;
+  }
+
+  /* Ambient View */
+  .ambient-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; height: 100%; }
+  .ambient-hero {
+    display: flex; flex-direction: column; justify-content: space-between;
+    background: linear-gradient(155deg, rgba(45,127,249,0.16), rgba(138,125,255,0.08) 55%, rgba(255,255,255,0.03));
+  }
+  .hero-clock { font-size: 98px; font-weight: 700; line-height: 1; letter-spacing: -2px; }
+  .hero-date { font-size: 22px; color: var(--muted); margin-top: 6px; }
+  .glance-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+  .ambient-side { display: grid; grid-template-rows: auto auto 1fr; gap: 12px; }
+  .weather-big { display: flex; align-items: center; justify-content: space-between; }
+  .weather-temp { font-size: 46px; font-weight: 700; }
+  .weather-meta { color: var(--muted); font-size: 14px; }
+
+  /* Home Control Grid */
+  .home-grid { display: grid; grid-template-columns: 1.2fr 1fr 0.9fr; gap: 12px; }
+  .entity-list { display: flex; flex-direction: column; gap: 10px; }
+  .entity-row {
+    background: rgba(255,255,255,0.04); border: 1px solid var(--border); border-radius: 14px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .entity-row-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .entity-name { font-weight: 600; font-size: 15px; }
+  .entity-sub { font-size: 12px; color: var(--muted); }
+  .slider {
+    width: 100%; height: 28px; accent-color: var(--accent); cursor: pointer;
+  }
+  .thermo-box { display: flex; align-items: center; justify-content: space-between; margin: 8px 0 12px; }
+  .thermo-val { font-size: 42px; font-weight: 700; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { min-height: 40px; padding: 0 12px; font-size: 13px; border-radius: 999px; }
+  .cal-item { display: flex; gap: 12px; padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .cal-item:last-child { border-bottom: none; }
+  .cal-time { font-weight: 700; color: var(--accent); min-width: 52px; }
+
+  /* Media View */
+  .media-grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 14px; height: 100%; }
+  .now-playing {
+    display: flex; flex-direction: column; justify-content: space-between;
+    background: linear-gradient(145deg, rgba(138,125,255,0.18), rgba(45,127,249,0.08));
+  }
+  .track-title { font-size: 32px; font-weight: 700; margin: 8px 0 4px; }
+  .track-artist { font-size: 18px; color: var(--muted); }
+  .media-controls { display: flex; gap: 12px; margin: 18px 0; }
+  .media-controls button { flex: 1; min-height: 56px; font-size: 17px; font-weight: 600; }
+
+  /* Timers View */
+  .timers-layout { display: grid; grid-template-columns: 360px 1fr; gap: 14px; height: 100%; }
+  .preset-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+  .form-col { display: flex; flex-direction: column; gap: 10px; }
+  .input {
+    width: 100%; min-height: 48px; border-radius: 12px; border: 1px solid var(--border);
+    background: rgba(0,0,0,0.3); padding: 0 14px; color: var(--text); font-size: 15px;
+    user-select: text;
+  }
+  .timer-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; align-content: start; }
+  .timer-card {
+    background: rgba(255,255,255,0.05); border: 1px solid var(--border); border-radius: 18px;
+    padding: 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .timer-card.ringing { border-color: var(--danger); background: rgba(255, 93, 115, 0.16); animation: pulse 1s infinite alternate; }
+  .timer-digits { font-size: 44px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .timer-actions { display: flex; gap: 8px; }
+  .timer-actions button { flex: 1; min-height: 44px; font-size: 13px; }
+
+  /* Assistant View */
+  .assistant-layout { display: grid; grid-template-rows: auto 1fr auto; gap: 10px; height: 100%; }
+  .chat-log {
+    display: flex; flex-direction: column; gap: 10px; overflow-y: auto; padding: 6px 4px;
+  }
+  .bubble {
+    max-width: 78%; padding: 12px 16px; border-radius: 18px; font-size: 15px; line-height: 1.45;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .bubble.user { align-self: flex-end; background: rgba(45,127,249,0.28); border: 1px solid rgba(92,184,255,0.4); }
+  .bubble.assistant { align-self: flex-start; background: rgba(255,255,255,0.08); border: 1px solid var(--border); }
+  .bubble-meta { font-size: 11px; color: var(--muted); margin-top: 4px; }
+
+  /* Bottom Voice Bar */
+  .voicebar {
+    display: flex; align-items: center; gap: 12px;
+    background: var(--glass-strong); border: 1px solid var(--border); border-radius: 20px;
+    padding: 0 14px; backdrop-filter: blur(16px);
+  }
+  .orb {
+    width: 44px; height: 44px; border-radius: 50%; flex-shrink: 0;
+    background: radial-gradient(circle at 35% 35%, #66c7ff, #3b5bff);
+    box-shadow: 0 0 16px rgba(92, 184, 255, 0.45);
+    transition: transform 0.15s ease, box-shadow 0.2s ease;
+  }
+  .orb.listening { background: radial-gradient(circle at 35% 35%, #5effb3, #17a589); box-shadow: 0 0 26px rgba(61, 220, 151, 0.8); animation: pulse 0.9s infinite alternate; }
+  .orb.processing { background: radial-gradient(circle at 35% 35%, #ffda75, #ff8b3d); box-shadow: 0 0 26px rgba(255, 190, 92, 0.8); animation: spin 1.2s linear infinite; }
+  .orb.speaking { background: radial-gradient(circle at 35% 35%, #c59bff, #6b5bff); box-shadow: 0 0 26px rgba(138, 125, 255, 0.85); }
+  .viz { display: flex; align-items: center; gap: 3px; height: 32px; width: 48px; }
+  .viz-bar { width: 6px; height: 6px; border-radius: 3px; background: var(--accent); transition: height 0.08s linear; }
+  .voice-input { flex: 1; min-height: 48px; }
+
+  /* Ringing Banner */
+  .ring-banner {
+    position: fixed; left: 18px; right: 18px; bottom: 102px; z-index: 600;
+    background: linear-gradient(135deg, #c92a42, #ff5d73); border-radius: 20px;
+    padding: 16px 22px; display: none; align-items: center; justify-content: space-between;
+    box-shadow: 0 14px 40px rgba(255, 93, 115, 0.45);
+  }
+  .ring-banner.show { display: flex; }
+  .ring-banner button { background: #fff; color: #111; font-weight: 800; min-height: 56px; padding: 0 28px; font-size: 18px; }
+
+  /* Drawers & Modals */
+  .overlay {
+    position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 700;
+    display: none; align-items: center; justify-content: center; backdrop-filter: blur(6px);
+  }
+  .overlay.show { display: flex; }
+  .modal {
+    width: min(560px, 92vw); background: #131926; border: 1px solid var(--border);
+    border-radius: 24px; padding: 22px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .modal-header { display: flex; justify-content: space-between; align-items: center; }
+  .modal-header h2 { margin: 0; font-size: 20px; }
+  .quick-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .toast {
+    position: fixed; top: 84px; right: 22px; z-index: 800;
+    background: #1b2436; border: 1px solid var(--accent); border-radius: 14px;
+    padding: 12px 16px; font-size: 14px; display: none; box-shadow: 0 10px 28px rgba(0,0,0,0.4);
+  }
+  .toast.show { display: block; }
+
+  @keyframes pulse { from { transform: scale(0.95); } to { transform: scale(1.08); } }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="app" id="appRoot">
+  <!-- Top Status Bar -->
+  <header class="topbar">
+    <div class="top-left">
+      <div>
+        <div class="top-clock" id="topClock">--:--</div>
+        <div class="top-date" id="topDate">Loading...</div>
+      </div>
+      <div class="pill" id="weatherPill">--°C</div>
+      <div class="pill" id="micPill">
+        <span class="dot" id="watchdogDot"></span>
+        <span id="micLabel">Mic</span>
+        <div class="mini-meter"><div class="mini-meter-fill" id="miniMeter"></div></div>
+      </div>
+      <div class="pill" id="haStatusPill">Demo Mode</div>
+    </div>
+    <div class="top-right">
+      <button class="top-btn focusable" id="btnQuickDrawer">Controls</button>
+      <button class="top-btn focusable" id="btnSettings">Settings</button>
+      <button class="top-btn primary focusable" id="btnGameMode">Game Mode</button>
+      <button class="top-btn focusable" id="btnDesktopMode">Desktop</button>
+    </div>
+  </header>
+
+  <!-- Main Tabs -->
+  <nav class="tabs" id="tabBar">
+    <button class="tab-btn active focusable" data-tab="ambient">Ambient</button>
+    <button class="tab-btn focusable" data-tab="home">Home Control</button>
+    <button class="tab-btn focusable" data-tab="media">Media</button>
+    <button class="tab-btn focusable" data-tab="timers">Timers</button>
+    <button class="tab-btn focusable" data-tab="assistant">Assistant</button>
+  </nav>
+
+  <!-- Main Content -->
+  <main class="main" id="swipeContainer">
+    <!-- 1. Ambient -->
+    <section class="view active" id="view-ambient">
+      <div class="ambient-grid">
+        <div class="card ambient-hero">
+          <div>
+            <div class="hero-clock" id="heroClock">--:--</div>
+            <div class="hero-date" id="heroDate"></div>
+            <div class="glance-row" id="ambientGlance"></div>
+          </div>
+          <div>
+            <div class="card-title">Quick Actions</div>
+            <div class="chip-row">
+              <button class="chip focusable" data-prompt="Set a 5 minute timer">5m Timer</button>
+              <button class="chip focusable" data-prompt="Turn off all lights">All Lights Off</button>
+              <button class="chip focusable" data-prompt="Night mode on">Night Mode</button>
+              <button class="chip focusable" data-tab-jump="home">Open Home</button>
+            </div>
+          </div>
+        </div>
+        <div class="ambient-side">
+          <div class="card" id="ambientWeatherCard"></div>
+          <div class="card" id="ambientMediaCard"></div>
+          <div class="card" id="ambientTimersCard"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Home Control -->
+    <section class="view" id="view-home">
+      <div class="home-grid">
+        <div class="card">
+          <div class="card-title">
+            <span>Lights</span>
+            <button class="chip focusable" id="btnAllLightsOff">All Off</button>
+          </div>
+          <div class="entity-list" id="lightsList"></div>
+        </div>
+        <div class="entity-list">
+          <div class="card" id="climateCard"></div>
+          <div class="card" id="vacuumCard"></div>
+          <div class="card">
+            <div class="card-title">Switches</div>
+            <div class="entity-list" id="switchesList"></div>
+          </div>
+        </div>
+        <div class="entity-list">
+          <div class="card">
+            <div class="card-title">Scenes & Scripts</div>
+            <div class="entity-list" id="scriptsList"></div>
+          </div>
+          <div class="card">
+            <div class="card-title">Upcoming Calendar</div>
+            <div id="calendarList"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Media -->
+    <section class="view" id="view-media">
+      <div class="media-grid">
+        <div class="card now-playing" id="mediaHeroCard"></div>
+        <div class="card">
+          <div class="card-title">
+            <span>Speakers & Displays</span>
+            <span class="pill" id="duckBadge">Normal</span>
+          </div>
+          <div class="entity-list" id="mediaPlayersList"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. Timers -->
+    <section class="view" id="view-timers">
+      <div class="timers-layout">
+        <div class="card">
+          <div class="card-title">Quick Timers</div>
+          <div class="preset-grid">
+            <button class="focusable" data-preset="60">1m</button>
+            <button class="focusable" data-preset="180">3m</button>
+            <button class="focusable" data-preset="300">5m</button>
+            <button class="focusable" data-preset="600">10m</button>
+            <button class="focusable" data-preset="900">15m</button>
+            <button class="focusable" data-preset="1800">30m</button>
+          </div>
+          <div class="card-title">Custom Timer</div>
+          <div class="form-col">
+            <input class="input" id="timerLabelInput" placeholder="Label (e.g. Pasta, Tea)" />
+            <input class="input" id="timerSecsInput" type="number" min="5" value="120" placeholder="Duration (seconds)" />
+            <button class="primary focusable" id="btnCreateTimer">Start Timer</button>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title">Active Timers</div>
+          <div class="timer-cards" id="timersGrid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Assistant -->
+    <section class="view" id="view-assistant">
+      <div class="card assistant-layout">
+        <div class="card-title" style="margin:0;">
+          <span>Deck Assistant Conversation</span>
+          <span class="pill" id="harnessBadge">Harness: stdio_cli</span>
+        </div>
+        <div class="chat-log" id="chatLog"></div>
+        <div class="chip-row">
+          <button class="chip focusable" data-prompt="Set a 5 minute timer">Set a 5 minute timer</button>
+          <button class="chip focusable" data-prompt="Brightness 40%">Brightness 40%</button>
+          <button class="chip focusable" data-prompt="Volume 50%">Volume 50%</button>
+          <button class="chip focusable" data-prompt="Turn off all lights">Turn off lights</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Bottom Persistent Voice Bar -->
+  <footer class="voicebar">
+    <div class="orb" id="voiceOrb" title="Assistant State"></div>
+    <div class="viz" id="voiceViz">
+      <div class="viz-bar"></div><div class="viz-bar"></div><div class="viz-bar"></div>
+      <div class="viz-bar"></div><div class="viz-bar"></div>
+    </div>
+    <button class="primary focusable" id="btnTapTalk">Tap to Talk</button>
+    <input class="input voice-input" id="promptInput" placeholder='Ask Deck Assistant or type a command ("set a 5 minute timer", "brightness 50%")...' />
+    <button class="focusable" id="btnSendPrompt">Send</button>
+  </footer>
+</div>
+
+<!-- Ringing Timer Alert Banner -->
+<div class="ring-banner" id="ringBanner">
+  <div>
+    <div style="font-size:13px; text-transform:uppercase; opacity:0.85;">Timer Complete</div>
+    <div style="font-size:26px; font-weight:800;" id="ringLabel">Timer</div>
+  </div>
+  <button id="btnDismissRing">DISMISS</button>
+</div>
+
+<!-- Quick Controls Drawer -->
+<div class="overlay" id="quickOverlay">
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Quick Controls</h2>
+      <button id="btnCloseQuick">Close</button>
+    </div>
+    <div>
+      <div class="quick-row"><span>Display Brightness</span><strong id="lblBright">75%</strong></div>
+      <input type="range" min="5" max="100" value="75" class="slider" id="rngBright" />
+    </div>
+    <div>
+      <div class="quick-row"><span>Speaker Volume</span><strong id="lblVol">60%</strong></div>
+      <input type="range" min="0" max="100" value="60" class="slider" id="rngVol" />
+    </div>
+    <div class="chip-row">
+      <button class="focusable" id="btnToggleSpeakerMute">Speaker Mute</button>
+      <button class="focusable" id="btnToggleMicMute">Mic Mute</button>
+      <button class="focusable" id="btnToggleDnd">Do Not Disturb</button>
+      <button class="focusable" id="btnToggleNight">Night Mode</button>
+    </div>
+  </div>
+</div>
+
+<!-- Settings Modal -->
+<div class="overlay" id="settingsOverlay">
+  <div class="modal">
+    <div class="modal-header">
+      <h2>Home Assistant Connection</h2>
+      <button id="btnCloseSettings">Close</button>
+    </div>
+    <div style="font-size:13px; color:var(--muted);">
+      Leave blank to run in interactive offline Demo Mode.
+    </div>
+    <input class="input" id="haUrlInput" placeholder="http://homeassistant.local:8123" />
+    <input class="input" id="haTokenInput" type="password" placeholder="Long-Lived Access Token" />
+    <div class="quick-row">
+      <button class="primary" id="btnSaveHa">Save & Connect</button>
+      <button id="btnClearHa">Use Demo Mode</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const TABS = ["ambient", "home", "media", "timers", "assistant"];
+  let currentTab = "ambient";
+  let snapshot = null;
+  let streamingText = "";
+  let selectedMediaId = "media_player.living_room";
+  let ws = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function toast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  async function api(path, body, method = "POST") {
+    const opts = { method, headers: { "Content-Type": "application/json" } };
+    if (body !== undefined) opts.body = JSON.stringify(body);
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (data.snapshot) applySnapshot(data.snapshot);
+    return { ok: res.ok, data };
+  }
+
+  function updateClock() {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, "0");
+    const mm = String(now.getMinutes()).padStart(2, "0");
+    const timeStr = `${hh}:${mm}`;
+    const dateStr = now.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+    $("topClock").textContent = timeStr;
+    $("topDate").textContent = dateStr;
+    $("heroClock").textContent = timeStr;
+    $("heroDate").textContent = dateStr;
+  }
+
+  function fmtTimer(secs) {
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const s = secs % 60;
+    const mm = String(m).padStart(2, "0");
+    const ss = String(s).padStart(2, "0");
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function switchTab(tab) {
+    if (!TABS.includes(tab)) return;
+    currentTab = tab;
+    document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tab}`));
+  }
+
+  function updateAudioViz(level, st, health) {
+    const pct = Math.max(4, Math.min(100, Math.round((level || 0) * 100)));
+    $("miniMeter").style.width = `${pct}%`;
+    const dot = $("watchdogDot");
+    dot.className = "dot " + (health || "healthy");
+    const orb = $("voiceOrb");
+    orb.className = "orb " + (st || "idle");
+    const bars = $("voiceViz").children;
+    for (let i = 0; i < bars.length; i++) {
+      const wave = Math.max(6, Math.round(6 + (level || 0) * 26 * (0.5 + 0.5 * Math.sin(Date.now() / 90 + i))));
+      bars[i].style.height = `${wave}px`;
+    }
+  }
+
+  function applySnapshot(snap) {
+    snapshot = snap;
+    document.body.classList.toggle("night-mode", !!snap.device.night_mode);
+    updateAudioViz(snap.audio_level, snap.assistant_state, snap.watchdog_health);
+
+    $("micLabel").textContent = snap.device.mic_muted ? "Mic Muted" : "Mic Live";
+    $("haStatusPill").textContent = snap.ha_connected ? "HA Connected" : "Demo Mode";
+    $("harnessBadge").textContent = `Harness: ${snap.harness_kind}`;
+    $("duckBadge").textContent = snap.media_ducked ? "Media Ducked" : "Normal";
+
+    $("lblBright").textContent = `${snap.device.brightness_pct}%`;
+    $("rngBright").value = snap.device.brightness_pct;
+    $("lblVol").textContent = `${snap.device.volume_pct}%`;
+    $("rngVol").value = snap.device.volume_pct;
+    $("btnToggleSpeakerMute").classList.toggle("active", snap.device.speaker_muted);
+    $("btnToggleMicMute").classList.toggle("active", snap.device.mic_muted);
+    $("btnToggleDnd").classList.toggle("active", snap.device.dnd);
+    $("btnToggleNight").classList.toggle("active", snap.device.night_mode);
+    if (snap.ha_url && document.activeElement !== $("haUrlInput")) {
+      $("haUrlInput").value = snap.ha_url;
+    }
+
+    const entities = snap.entities || [];
+    const weather = entities.find((e) => e.domain === "weather");
+    const lights = entities.filter((e) => e.domain === "light");
+    const climate = entities.find((e) => e.domain === "climate");
+    const switches = entities.filter((e) => e.domain === "switch");
+    const players = entities.filter((e) => e.domain === "media_player");
+    const vacuum = entities.find((e) => e.domain === "vacuum");
+    const calendar = entities.find((e) => e.domain === "calendar");
+    const scripts = entities.filter((e) => e.domain === "script");
+
+    if (weather) {
+      const a = weather.attributes || {};
+      const temp = a.temperature ?? "--";
+      const unit = a.unit || "°C";
+      const cond = a.condition_label || weather.state;
+      $("weatherPill").textContent = `${temp}${unit} · ${cond}`;
+      $("ambientWeatherCard").innerHTML = `
+        <div class="card-title"><span>Weather</span><span>${cond}</span></div>
+        <div class="weather-big">
+          <div class="weather-temp">${temp}${unit}</div>
+          <div class="weather-meta">H: ${a.high ?? "--"}${unit} · L: ${a.low ?? "--"}${unit}<br/>Humidity: ${a.humidity ?? "--"}%</div>
+        </div>
+      `;
+    }
+
+    const lightsOn = lights.filter((l) => l.state === "on").length;
+    const activeTimers = (snap.timers || []).filter((t) => t.status === "running" || t.status === "ringing");
+    $("ambientGlance").innerHTML = `
+      <div class="pill">${lightsOn} of ${lights.length} lights on</div>
+      <div class="pill">${activeTimers.length} active timer(s)</div>
+      <div class="pill">Session: ${snap.session}</div>
+      ${snap.device.dnd ? '<div class="pill">DND On</div>' : ""}
+    `;
+
+    const primaryPlayer = players.find((p) => p.entity_id === selectedMediaId) || players[0];
+    if (primaryPlayer) {
+      selectedMediaId = primaryPlayer.entity_id;
+      const a = primaryPlayer.attributes || {};
+      $("ambientMediaCard").innerHTML = `
+        <div class="card-title"><span>Now Playing</span><span>${primaryPlayer.state}</span></div>
+        <div style="font-size:17px; font-weight:700;">${a.media_title || primaryPlayer.name}</div>
+        <div style="font-size:13px; color:var(--muted); margin-bottom:10px;">${a.media_artist || ""}</div>
+        <div style="display:flex; gap:8px;">
+          <button style="flex:1; min-height:42px;" onclick="window._ha('${primaryPlayer.entity_id}','media_previous_track')">Prev</button>
+          <button class="primary" style="flex:1; min-height:42px;" onclick="window._ha('${primaryPlayer.entity_id}','media_play_pause')">${primaryPlayer.state === "playing" ? "Pause" : "Play"}</button>
+          <button style="flex:1; min-height:42px;" onclick="window._ha('${primaryPlayer.entity_id}','media_next_track')">Next</button>
+        </div>
+      `;
+
+      const volPct = Math.round((a.volume_level ?? 0.5) * 100);
+      $("mediaHeroCard").innerHTML = `
+        <div>
+          <div class="card-title"><span>${primaryPlayer.name}</span><span>${primaryPlayer.state.toUpperCase()}</span></div>
+          <div class="track-title">${a.media_title || "Nothing Playing"}</div>
+          <div class="track-artist">${a.media_artist || "Idle"}</div>
+        </div>
+        <div>
+          <div class="media-controls">
+            <button onclick="window._ha('${primaryPlayer.entity_id}','media_previous_track')">Previous</button>
+            <button class="primary" onclick="window._ha('${primaryPlayer.entity_id}','media_play_pause')">${primaryPlayer.state === "playing" ? "Pause" : "Play"}</button>
+            <button onclick="window._ha('${primaryPlayer.entity_id}','media_next_track')">Next</button>
+          </div>
+          <div class="quick-row"><span>Player Volume</span><strong>${volPct}%</strong></div>
+          <input type="range" min="0" max="100" value="${volPct}" class="slider"
+            onchange="window._ha('${primaryPlayer.entity_id}','volume_set',{volume_level:this.value/100})" />
+        </div>
+      `;
+    }
+
+    $("mediaPlayersList").innerHTML = players.map((p) => {
+      const a = p.attributes || {};
+      const sel = p.entity_id === selectedMediaId ? "active" : "";
+      return `
+        <div class="entity-row">
+          <div class="entity-row-top">
+            <div>
+              <div class="entity-name">${p.name}</div>
+              <div class="entity-sub">${a.media_title || "Idle"} · ${p.state}</div>
+            </div>
+            <button class="${sel}" onclick="window._selectMedia('${p.entity_id}')">${sel ? "Selected" : "Select"}</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    $("ambientTimersCard").innerHTML = `
+      <div class="card-title"><span>Timers</span><span>${activeTimers.length} active</span></div>
+      ${activeTimers.length === 0
+        ? '<div style="color:var(--muted); font-size:14px;">No active timers. Tap Timers or say "Set a 5 minute timer".</div>'
+        : activeTimers.slice(0, 3).map((t) => `
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 0;">
+              <strong>${t.label}</strong>
+              <span style="font-size:20px; font-weight:700;">${fmtTimer(t.remaining_secs)}</span>
+            </div>
+          `).join("")}
+    `;
+
+    $("lightsList").innerHTML = lights.map((l) => {
+      const bp = (l.attributes && l.attributes.brightness_pct) ?? 80;
+      const isOn = l.state === "on";
+      return `
+        <div class="entity-row">
+          <div class="entity-row-top">
+            <div>
+              <div class="entity-name">${l.name}</div>
+              <div class="entity-sub">${l.room} · ${isOn ? bp + "%" : "Off"}</div>
+            </div>
+            <button class="${isOn ? "primary" : ""}" onclick="window._ha('${l.entity_id}','toggle')">${isOn ? "ON" : "OFF"}</button>
+          </div>
+          <input type="range" min="0" max="100" value="${isOn ? bp : 0}" class="slider"
+            onchange="window._ha('${l.entity_id}','turn_on',{brightness_pct:Number(this.value)})" />
+        </div>
+      `;
+    }).join("");
+
+    if (climate) {
+      const a = climate.attributes || {};
+      const target = a.temperature ?? 21;
+      const cur = a.current_temperature ?? 21;
+      const unit = a.unit || "°C";
+      const modes = a.hvac_modes || ["off", "heat", "cool", "auto"];
+      $("climateCard").innerHTML = `
+        <div class="card-title"><span>${climate.name}</span><span>Current ${cur}${unit}</span></div>
+        <div class="thermo-box">
+          <button onclick="window._ha('${climate.entity_id}','set_temperature',{temperature:${target - 0.5}})">-</button>
+          <div class="thermo-val">${target}${unit}</div>
+          <button onclick="window._ha('${climate.entity_id}','set_temperature',{temperature:${target + 0.5}})">+</button>
+        </div>
+        <div class="chip-row">
+          ${modes.map((m) => `<button class="chip ${climate.state === m ? "primary" : ""}" onclick="window._ha('${climate.entity_id}','set_hvac_mode',{hvac_mode:'${m}'})">${m}</button>`).join("")}
+        </div>
+      `;
+    }
+
+    if (vacuum) {
+      const a = vacuum.attributes || {};
+      $("vacuumCard").innerHTML = `
+        <div class="card-title"><span>${vacuum.name}</span><span>${a.battery_level ?? 100}% · ${vacuum.state}</span></div>
+        <div class="chip-row">
+          <button class="chip primary" onclick="window._ha('${vacuum.entity_id}','start')">Start</button>
+          <button class="chip" onclick="window._ha('${vacuum.entity_id}','pause')">Pause</button>
+          <button class="chip" onclick="window._ha('${vacuum.entity_id}','return_to_base')">Dock</button>
+        </div>
+      `;
+    }
+
+    $("switchesList").innerHTML = switches.map((s) => {
+      const isOn = s.state === "on";
+      return `
+        <div class="entity-row">
+          <div class="entity-row-top">
+            <div><div class="entity-name">${s.name}</div><div class="entity-sub">${s.room}</div></div>
+            <button class="${isOn ? "primary" : ""}" onclick="window._ha('${s.entity_id}','toggle')">${isOn ? "ON" : "OFF"}</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    $("scriptsList").innerHTML = scripts.map((s) => `
+      <div class="entity-row">
+        <div class="entity-row-top">
+          <div>
+            <div class="entity-name">${s.name}</div>
+            <div class="entity-sub">${(s.attributes && s.attributes.description) || ""}</div>
+          </div>
+          <button onclick="window._ha('${s.entity_id}','turn_on')">Run</button>
+        </div>
+      </div>
+    `).join("");
+
+    if (calendar) {
+      const evs = (calendar.attributes && calendar.attributes.events) || [];
+      $("calendarList").innerHTML = evs.map((ev) => `
+        <div class="cal-item">
+          <div class="cal-time">${ev.time}</div>
+          <div><div style="font-weight:600;">${ev.title}</div><div class="entity-sub">${ev.location || ""}</div></div>
+        </div>
+      `).join("") || '<div class="entity-sub">No upcoming events</div>';
+    }
+
+    const timers = snap.timers || [];
+    $("timersGrid").innerHTML = timers.length === 0
+      ? '<div style="color:var(--muted);">No timers yet. Pick a preset on the left.</div>'
+      : timers.map((t) => `
+          <div class="timer-card ${t.status === "ringing" ? "ringing" : ""}">
+            <div class="quick-row">
+              <strong>${t.label}</strong>
+              <span class="pill">${t.status}</span>
+            </div>
+            <div class="timer-digits">${fmtTimer(t.remaining_secs)}</div>
+            <div class="timer-actions">
+              ${t.status === "running"
+                ? `<button onclick="window._timerAct('${t.id}','pause')">Pause</button>`
+                : t.status === "paused"
+                  ? `<button class="primary" onclick="window._timerAct('${t.id}','resume')">Resume</button>`
+                  : t.status === "ringing"
+                    ? `<button class="primary" onclick="window._timerAct('${t.id}','dismiss')">Dismiss</button>`
+                    : ""}
+              <button class="danger" onclick="window._timerDel('${t.id}')">Delete</button>
+            </div>
+          </div>
+        `).join("");
+
+    const ringing = timers.find((t) => t.status === "ringing");
+    $("ringBanner").classList.toggle("show", !!ringing);
+    if (ringing) {
+      $("ringLabel").textContent = ringing.label;
+      $("btnDismissRing").onclick = () => window._timerAct(ringing.id, "dismiss");
+    }
+
+    renderChat();
+  }
+
+  function renderChat() {
+    if (!snapshot) return;
+    const log = $("chatLog");
+    const turns = snapshot.conversation || [];
+    let html = turns.map((t) => `
+      <div class="bubble ${t.role}">
+        <div>${escapeHtml(t.text)}</div>
+        <div class="bubble-meta">${t.role} · ${t.source}</div>
+      </div>
+    `).join("");
+    if (streamingText) {
+      html += `<div class="bubble assistant"><div>${escapeHtml(streamingText)}</div><div class="bubble-meta">streaming...</div></div>`;
+    }
+    log.innerHTML = html;
+    log.scrollTop = log.scrollHeight;
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  }
+
+  window._ha = async (entity_id, service, data = {}) => {
+    const res = await api("/api/smarthome/action", { entity_id, service, data });
+    if (res.data && res.data.message) toast(res.data.message);
+  };
+  window._selectMedia = (id) => { selectedMediaId = id; if (snapshot) applySnapshot(snapshot); };
+  window._timerAct = async (id, act) => { await api(`/api/timers/${id}/${act}`, {}); };
+  window._timerDel = async (id) => { await api(`/api/timers/${id}`, undefined, "DELETE"); };
+
+  async function sendPrompt(text) {
+    const clean = (text || "").trim();
+    if (!clean) return;
+    $("promptInput").value = "";
+    streamingText = "";
+    const res = await api("/api/voice/prompt", { text: clean });
+    streamingText = "";
+    if (res.data && res.data.reply) toast(res.data.reply);
+  }
+
+  function connectWs() {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    ws = new WebSocket(`${proto}://${location.host}/ws`);
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "snapshot") applySnapshot(msg.snapshot);
+        else if (msg.type === "audio_tick") updateAudioViz(msg.audio_level, msg.assistant_state, msg.watchdog_health);
+        else if (msg.type === "harness_delta") {
+          streamingText += (streamingText ? "\n" : "") + msg.delta;
+          renderChat();
+        } else if (msg.type === "harness_done") {
+          streamingText = "";
+        } else if (msg.type === "timer_ringing") {
+          toast(`Timer ringing: ${msg.timer.label}`);
+        }
+      } catch (_) {}
+    };
+    ws.onclose = () => setTimeout(connectWs, 1500);
+  }
+
+  // Event wiring
+  document.querySelectorAll(".tab-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+  document.querySelectorAll("[data-tab-jump]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tabJump)));
+  document.querySelectorAll("[data-prompt]").forEach((b) => b.addEventListener("click", () => sendPrompt(b.dataset.prompt)));
+  document.querySelectorAll("[data-preset]").forEach((b) => b.addEventListener("click", async () => {
+    const secs = Number(b.dataset.preset);
+    await api("/api/timers", { label: `${secs / 60}m Timer`, duration_secs: secs });
+    toast(`Started ${secs / 60}m timer`);
+  }));
+
+  $("btnCreateTimer").onclick = async () => {
+    const label = $("timerLabelInput").value || "Timer";
+    const secs = Number($("timerSecsInput").value || 60);
+    await api("/api/timers", { label, duration_secs: secs });
+    $("timerLabelInput").value = "";
+    toast(`Started ${label}`);
+  };
+  $("btnAllLightsOff").onclick = () => window._ha("light.all", "turn_off");
+  $("btnTapTalk").onclick = async () => {
+    await api("/api/voice/wake", {});
+    $("promptInput").focus();
+  };
+  $("btnSendPrompt").onclick = () => sendPrompt($("promptInput").value);
+  $("promptInput").addEventListener("keydown", (e) => { if (e.key === "Enter") sendPrompt($("promptInput").value); });
+
+  $("btnQuickDrawer").onclick = () => $("quickOverlay").classList.add("show");
+  $("btnCloseQuick").onclick = () => $("quickOverlay").classList.remove("show");
+  $("btnSettings").onclick = () => $("settingsOverlay").classList.add("show");
+  $("btnCloseSettings").onclick = () => $("settingsOverlay").classList.remove("show");
+
+  $("rngBright").oninput = (e) => { $("lblBright").textContent = `${e.target.value}%`; };
+  $("rngBright").onchange = (e) => api("/api/device/brightness", { percent: Number(e.target.value) });
+  $("rngVol").oninput = (e) => { $("lblVol").textContent = `${e.target.value}%`; };
+  $("rngVol").onchange = (e) => api("/api/device/volume", { percent: Number(e.target.value) });
+  $("btnToggleSpeakerMute").onclick = () => {
+    if (!snapshot) return;
+    api("/api/device/volume", { percent: snapshot.device.volume_pct, muted: !snapshot.device.speaker_muted });
+  };
+  $("btnToggleMicMute").onclick = () => {
+    if (!snapshot) return;
+    api("/api/device/mic-mute", { muted: !snapshot.device.mic_muted });
+  };
+  $("btnToggleDnd").onclick = () => {
+    if (!snapshot) return;
+    api("/api/device/dnd", { enabled: !snapshot.device.dnd });
+  };
+  $("btnToggleNight").onclick = () => {
+    if (!snapshot) return;
+    api("/api/device/dnd", { night_mode: !snapshot.device.night_mode });
+  };
+
+  $("btnSaveHa").onclick = async () => {
+    await api("/api/config/home-assistant", { url: $("haUrlInput").value, token: $("haTokenInput").value });
+    $("settingsOverlay").classList.remove("show");
+    toast("Updated Home Assistant connection");
+  };
+  $("btnClearHa").onclick = async () => {
+    $("haUrlInput").value = ""; $("haTokenInput").value = "";
+    await api("/api/config/home-assistant", { url: "", token: "" });
+    $("settingsOverlay").classList.remove("show");
+    toast("Switched to Demo Mode");
+  };
+
+  $("btnGameMode").onclick = async () => {
+    const res = await api("/api/session/switch", { target: "gamescope", dry_run: false });
+    toast(res.data.message || res.data.error || "Switching to Game Mode");
+  };
+  $("btnDesktopMode").onclick = async () => {
+    const res = await api("/api/session/switch", { target: "plasma", dry_run: false });
+    toast(res.data.message || res.data.error || "Switching to Desktop");
+  };
+
+  // Touch swipe between tabs
+  let touchX = null;
+  $("swipeContainer").addEventListener("touchstart", (e) => { touchX = e.touches[0].clientX; }, { passive: true });
+  $("swipeContainer").addEventListener("touchend", (e) => {
+    if (touchX === null) return;
+    const dx = e.changedTouches[0].clientX - touchX;
+    touchX = null;
+    if (Math.abs(dx) > 70) {
+      const idx = TABS.indexOf(currentTab);
+      const next = dx < 0 ? Math.min(TABS.length - 1, idx + 1) : Math.max(0, idx - 1);
+      switchTab(TABS[next]);
+    }
+  }, { passive: true });
+
+  // Keyboard & Gamepad navigation (Steam Deck controls)
+  let gpIndex = 0;
+  let lastGpPress = 0;
+  function getFocusables() {
+    return Array.from(document.querySelectorAll(".view.active button, .topbar button, .tabs button, .voicebar button"))
+      .filter((el) => el.offsetParent !== null);
+  }
+  function moveFocus(delta) {
+    const list = getFocusables();
+    if (!list.length) return;
+    list.forEach((el) => el.classList.remove("gp-focus"));
+    gpIndex = (gpIndex + delta + list.length) % list.length;
+    list[gpIndex].classList.add("gp-focus");
+    list[gpIndex].focus();
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (document.activeElement && document.activeElement.tagName === "INPUT") {
+      if (e.key === "Escape") document.activeElement.blur();
+      return;
+    }
+    if (e.key === "Escape") {
+      $("quickOverlay").classList.remove("show");
+      $("settingsOverlay").classList.remove("show");
+    } else if (e.key === "ArrowRight") moveFocus(1);
+    else if (e.key === "ArrowLeft") moveFocus(-1);
+    else if (e.key === "ArrowDown") moveFocus(2);
+    else if (e.key === "ArrowUp") moveFocus(-2);
+    else if (e.key === "Enter" && document.activeElement) document.activeElement.click();
+  });
+
+  function pollGamepad() {
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    const now = performance.now();
+    for (const gp of pads) {
+      if (!gp || now - lastGpPress < 190) continue;
+      const b = gp.buttons;
+      const ax = gp.axes[0] || 0;
+      const ay = gp.axes[1] || 0;
+      if (b[4] && b[4].pressed) { // LB
+        const idx = TABS.indexOf(currentTab);
+        switchTab(TABS[(idx + TABS.length - 1) % TABS.length]);
+        lastGpPress = now;
+      } else if (b[5] && b[5].pressed) { // RB
+        const idx = TABS.indexOf(currentTab);
+        switchTab(TABS[(idx + 1) % TABS.length]);
+        lastGpPress = now;
+      } else if ((b[15] && b[15].pressed) || ax > 0.6) {
+        moveFocus(1); lastGpPress = now;
+      } else if ((b[14] && b[14].pressed) || ax < -0.6) {
+        moveFocus(-1); lastGpPress = now;
+      } else if ((b[13] && b[13].pressed) || ay > 0.6) {
+        moveFocus(2); lastGpPress = now;
+      } else if ((b[12] && b[12].pressed) || ay < -0.6) {
+        moveFocus(-2); lastGpPress = now;
+      } else if (b[0] && b[0].pressed) { // A
+        const list = getFocusables();
+        if (list[gpIndex]) list[gpIndex].click();
+        lastGpPress = now;
+      } else if (b[1] && b[1].pressed) { // B
+        $("quickOverlay").classList.remove("show");
+        $("settingsOverlay").classList.remove("show");
+        lastGpPress = now;
+      }
+    }
+    requestAnimationFrame(pollGamepad);
+  }
+
+  updateClock();
+  setInterval(updateClock, 1000);
+  fetch("/api/snapshot").then((r) => r.json()).then(applySnapshot).catch(() => {});
+  connectWs();
+  requestAnimationFrame(pollGamepad);
+})();
+</script>
+</body>
+</html>

@@ -1,10 +1,14 @@
 pub mod config;
+pub mod domain;
 pub mod ipc;
 pub mod state;
 
 pub use config::{
-    AppConfig, AudioConfig, ConfigError, HarnessConfig, HarnessKind, IpcConfig, SessionConfig,
-    WakeConfig,
+    AppConfig, AudioConfig, ConfigError, HarnessConfig, HarnessKind, HomeAssistantConfig,
+    IpcConfig, SessionConfig, WakeConfig, WebConfig,
+};
+pub use domain::{
+    Alarm, ConversationTurn, DeviceState, SmartDomain, SmartEntity, Timer, TimerStatus, UiSnapshot,
 };
 pub use ipc::{decode_ndjson_line, encode_ndjson_line, AssistantEvent, IpcRequest, IpcResponse};
 pub use state::{AssistantState, StateEvent, StateTransitionError};
