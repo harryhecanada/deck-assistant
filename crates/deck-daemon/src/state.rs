@@ -669,6 +669,9 @@ pub fn split_into_clauses(text: &str) -> Vec<String> {
                 }
                 buf.clear();
             }
+            '.' if buf.chars().last().is_some_and(|c| c.is_ascii_digit()) => {
+                buf.push(ch);
+            }
             '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';' => {
                 buf.push(ch);
                 let trimmed = buf.trim();
@@ -951,6 +954,16 @@ mod tests {
         assert_eq!(
             split_into_clauses("Short, kept together."),
             vec!["Short, kept together."]
+        );
+
+        assert_eq!(
+            split_into_clauses("气温2.7度，湿度百分之96。"),
+            vec!["气温2.7度，湿度百分之96。"]
+        );
+
+        assert_eq!(
+            split_into_clauses("现在外面有雨，气温2.7度，湿度百分之96。"),
+            vec!["现在外面有雨，气温2.7度，", "湿度百分之96。"]
         );
     }
 

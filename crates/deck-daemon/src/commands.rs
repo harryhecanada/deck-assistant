@@ -284,23 +284,31 @@ fn weather_condition_zh(state: &str) -> &'static str {
     }
 }
 
+fn format_weather_number(v: f64) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{:.0}", v.round())
+    } else {
+        format!("{v:.1}")
+    }
+}
+
 fn format_zh_weather_reply(ent: &SmartEntity) -> String {
     let cond = weather_condition_zh(&ent.state);
     let temp = ent.attributes.get("temperature").and_then(|v| v.as_f64());
-    let unit = ent
+    let unit_zh = match ent
         .attributes
         .get("unit")
         .or_else(|| ent.attributes.get("temperature_unit"))
         .and_then(|v| v.as_str())
-        .unwrap_or("°C");
+        .map(str::trim)
+    {
+        Some("°F" | "℉" | "F") => "华氏度",
+        _ => "度",
+    };
 
     let mut reply = if let Some(t) = temp {
-        let t_str = if (t - t.round()).abs() < 0.05 {
-            format!("{:.0}", t.round())
-        } else {
-            format!("{t:.1}")
-        };
-        format!("现在外面{cond}，气温{t_str}{unit}")
+        let t_str = format_weather_number(t);
+        format!("现在外面{cond}，气温{t_str}{unit_zh}")
     } else {
         format!("现在外面{cond}")
     };
@@ -309,9 +317,13 @@ fn format_zh_weather_reply(ent: &SmartEntity) -> String {
         ent.attributes.get("high").and_then(|v| v.as_f64()),
         ent.attributes.get("low").and_then(|v| v.as_f64()),
     ) {
-        reply.push_str(&format!("，今天{:.0}到{:.0}{unit}", low.round(), high.round()));
+        reply.push_str(&format!(
+            "，今天{}到{}{unit_zh}",
+            format_weather_number(low.round()),
+            format_weather_number(high.round()),
+        ));
     } else if let Some(hum) = ent.attributes.get("humidity").and_then(|v| v.as_f64()) {
-        reply.push_str(&format!("，湿度{:.0}%", hum.round()));
+        reply.push_str(&format!("，湿度百分之{}", format_weather_number(hum)));
     }
 
     reply.push('。');
@@ -860,7 +872,8 @@ mod tests {
 
         // Weather uses cached weather.* entity; ignores AC queries
         let w = try_handle_local_command(&state, "今天天气怎么样").await.unwrap();
-        assert!(w.contains("多云") && w.contains("19"), "got {w}");
+        assert!(w.contains("多云") && w.contains("气温19度"), "got {w}");
+        assert!(!w.contains("°C") && !w.contains('%'), "got {w}");
         assert!(try_handle_local_command(&state, "空调多少度").await.is_none());
 
         // Single light on/off + multi-clause parallel execution
@@ -922,5 +935,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(en, "Volume set to 33%.");
+    }
+
+    #[test]
+    fn zh_weather_reply_uses_spoken_units_and_clean_numbers() {
+        let rainy = SmartEntity {
+            entity_id: "weather.home".into(),
+            domain: SmartDomain::Weather,
+            name: "Home".into(),
+            room: "Outside".into(),
+            state: "rainy".into(),
+            attributes: json!({
+                "temperature": 2.7,
+                "unit": "°C",
+                "humidity": 96.0,
+            }),
+        };
+        let reply = format_zh_weather_reply(&rainy);
+        assert_eq!(reply, "现在外面有雨，气温2.7度，湿度百分之96。");
+        assert!(!reply.contains("°C") && !reply.contains('%'));
+
+        let float_hum = SmartEntity {
+            entity_id: "weather.home".into(),
+            domain: SmartDomain::Weather,
+            name: "Home".into(),
+            room: "Outside".into(),
+            state: "cloudy".into(),
+            attributes: json!({
+                "temperature": 2.0,
+                "temperature_unit": "°C",
+                "humidity": 58.3,
+            }),
+        };
+        assert_eq!(
+            format_zh_weather_reply(&float_hum),
+            "现在外面阴，气温2度，湿度百分之58.3。"
+        );
     }
 }

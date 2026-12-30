@@ -121,8 +121,8 @@ _DUALMIC_PROB_RE = re.compile(r"\bprob=([0-9]+(?:\.[0-9]+)?)")
 ACK_TEXT = "在"
 ACK_GUARD_SECS = 0.35
 SPEECH_RMS_THRESHOLD = 0.005
-BARGE_IN_RMS = 0.032
-BARGE_IN_CHUNKS = 8  # 160 ms sustained speech
+BARGE_IN_RMS = float(os.environ.get("DECK_BARGE_IN_RMS", "0.09"))
+BARGE_IN_CHUNKS = int(os.environ.get("DECK_BARGE_IN_CHUNKS", "12"))  # 240 ms sustained speech
 ONSET_TIMEOUT_SECS = 6.5
 SILENCE_HANGOVER_SECS = 0.48
 MAX_UTTERANCE_SECS = 12.0
@@ -310,6 +310,11 @@ class DaemonEventPoster:
                 log.debug("[ipc] event %s post failed: %s", item.get("event"), exc)
 
 
+def should_trigger_external_listen(prev_state: str | None, new_state: str) -> bool:
+    """Only trigger on live idle -> listening transitions, never on initial snapshot."""
+    return prev_state == "idle" and new_state == "listening"
+
+
 class ExternalStateWsWatcher:
     """Minimal stdlib RFC6455 client watching ws://127.0.0.1:8930/ws for external wakes."""
 
@@ -425,7 +430,7 @@ class ExternalStateWsWatcher:
                 with self._lock:
                     self._sock = sock
                 backoff = 1.0
-                prev_state = "idle"
+                prev_state: str | None = None
                 pending_bytes = bytearray(extra)
 
                 def read_n(n: int) -> bytes | None:
@@ -493,7 +498,7 @@ class ExternalStateWsWatcher:
                         elif mtype == "audio_tick":
                             new_state = str(msg.get("assistant_state", "")).lower()
                         if new_state:
-                            if new_state == "listening" and prev_state == "idle":
+                            if should_trigger_external_listen(prev_state, new_state):
                                 if not self._should_ignore_external():
                                     self._on_external_listen()
                             prev_state = new_state

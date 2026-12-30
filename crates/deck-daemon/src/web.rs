@@ -906,6 +906,9 @@ impl StreamingClauseSplitter {
         for ch in chunk.chars() {
             match ch {
                 '\n' => self.flush_buf(&mut ready),
+                '.' if self.buf.chars().last().is_some_and(|c| c.is_ascii_digit()) => {
+                    self.buf.push(ch);
+                }
                 '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';' => {
                     self.buf.push(ch);
                     self.flush_buf(&mut ready);
@@ -3511,6 +3514,17 @@ mod tests {
         assert_eq!(s_ws.push("   \n\t "), None);
         assert_eq!(s_ws.finish(), None);
         assert_eq!(s_ws.emotion(), Some("curious"));
+    }
+
+    #[test]
+    fn streaming_clause_splitter_preserves_decimals_across_chunks() {
+        let mut s = StreamingClauseSplitter::default();
+        let mut out = Vec::new();
+        for chunk in ["气温2", ".", "7度", "，湿度百分之96。"] {
+            out.extend(s.push(chunk).into_iter().map(|(_, c)| c));
+        }
+        out.extend(s.finish().into_iter().map(|(_, c)| c));
+        assert_eq!(out, vec!["气温2.7度，湿度百分之96。"]);
     }
 
     #[tokio::test]

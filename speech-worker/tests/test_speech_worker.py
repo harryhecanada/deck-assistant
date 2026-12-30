@@ -148,5 +148,18 @@ class TestHybridRouting(unittest.TestCase):
         self.assertEqual(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
 
 
+class TestBargeInAndWsTransitions(unittest.TestCase):
+    def test_barge_in_defaults(self) -> None:
+        self.assertEqual(sw.BARGE_IN_RMS, 0.09)
+        self.assertEqual(sw.BARGE_IN_CHUNKS, 12)
+
+    def test_initial_listening_snapshot_does_not_trigger(self) -> None:
+        self.assertFalse(sw.should_trigger_external_listen(None, "listening"))
+        self.assertFalse(sw.should_trigger_external_listen(None, "idle"))
+        self.assertFalse(sw.should_trigger_external_listen("listening", "listening"))
+        self.assertFalse(sw.should_trigger_external_listen("speaking", "listening"))
+        self.assertTrue(sw.should_trigger_external_listen("idle", "listening"))
+
+
 if __name__ == "__main__":
     unittest.main()
