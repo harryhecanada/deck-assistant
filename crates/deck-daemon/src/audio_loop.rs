@@ -143,6 +143,7 @@ struct AutoScaleMeter {
     initialized: bool,
     noise_floor_db: f32,
     peak_db: f32,
+    smoothed_level: f32,
 }
 
 impl AutoScaleMeter {
@@ -151,25 +152,35 @@ impl AutoScaleMeter {
             initialized: false,
             noise_floor_db: -65.0,
             peak_db: -40.0,
+            smoothed_level: 0.05,
         }
     }
 
     fn update(&mut self, rms_db: f32) -> f32 {
-        let clamped = rms_db.clamp(-110.0, 0.0);
+        // Ignore pure digital-zero frames (e.g. PipeWire buffer gaps) so they do not pull the floor down.
+        if rms_db <= -100.0 {
+            self.smoothed_level *= 0.85;
+            return self.smoothed_level;
+        }
+        let clamped = rms_db.clamp(-95.0, 0.0);
         if !self.initialized {
             self.initialized = true;
             self.noise_floor_db = clamped;
             self.peak_db = clamped + 18.0;
-            return 0.05;
+            self.smoothed_level = 0.08;
+            return self.smoothed_level;
         }
-        let floor_alpha = if clamped < self.noise_floor_db { 0.05 } else { 0.0015 };
+        let floor_alpha = if clamped < self.noise_floor_db { 0.04 } else { 0.0015 };
         self.noise_floor_db += floor_alpha * (clamped - self.noise_floor_db);
 
         let peak_alpha = if clamped > self.peak_db { 0.25 } else { 0.002 };
         self.peak_db += peak_alpha * (clamped - self.peak_db);
 
         let ceil_db = self.peak_db.max(self.noise_floor_db + 18.0);
-        ((clamped - self.noise_floor_db) / (ceil_db - self.noise_floor_db)).clamp(0.0, 1.0)
+        let raw = ((clamped - self.noise_floor_db) / (ceil_db - self.noise_floor_db)).clamp(0.0, 1.0);
+        let smooth_alpha = if raw > self.smoothed_level { 0.5 } else { 0.2 };
+        self.smoothed_level += smooth_alpha * (raw - self.smoothed_level);
+        self.smoothed_level
     }
 }
 
@@ -183,7 +194,11 @@ mod tests {
         for _ in 0..200 {
             let _ = quiet.update(-65.0);
         }
+        let _ = quiet.update(-140.0);
         let idle = quiet.update(-65.0);
+        for _ in 0..5 {
+            let _ = quiet.update(-45.0);
+        }
         let speech = quiet.update(-45.0);
         assert!(idle < 0.15, "quiet idle should be low, got {idle}");
         assert!(speech > 0.75, "quiet mic speech should fill bar, got {speech}");
@@ -193,6 +208,9 @@ mod tests {
             let _ = hot.update(-32.0);
         }
         let hot_idle = hot.update(-32.0);
+        for _ in 0..5 {
+            let _ = hot.update(-12.0);
+        }
         let hot_speech = hot.update(-12.0);
         assert!(hot_idle < 0.15, "hot mic idle should be low, got {hot_idle}");
         assert!(hot_speech > 0.75, "hot mic speech should fill bar, got {hot_speech}");
