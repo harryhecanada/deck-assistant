@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use deck_audio_in::ChimeKind;
-use deck_core::{AssistantState, StateEvent, TimerStatus, UiSnapshot, API_VERSION};
+use deck_core::{AssistantState, StateEvent, TimerStatus, TrainingStatus, UiSnapshot, API_VERSION};
 use deck_harness::HarnessEvent;
 use deck_session::{detect_current_session, execute_switch_plan, plan_switch, SessionMode};
 use futures_util::{SinkExt, StreamExt};
@@ -71,6 +71,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/config/home-assistant", post(post_ha_config))
         .route("/api/wake/samples", get(get_wake_samples))
         .route("/api/wake/record", post(post_wake_record))
+        .route("/api/training/status", get(get_training_status))
+        .route("/api/training/toggle", post(post_training_toggle))
         .fallback(serve_ui_asset)
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -1171,6 +1173,44 @@ async fn post_wake_record(
     }
 }
 
+async fn get_training_status(State(state): State<Arc<AppState>>) -> Json<TrainingStatus> {
+    Json(state.training_status().await)
+}
+
+#[derive(Deserialize)]
+struct TrainingToggleBody {
+    enabled: bool,
+}
+
+async fn post_training_toggle(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<TrainingToggleBody>,
+) -> impl IntoResponse {
+    match state.set_training_enabled(body.enabled).await {
+        Ok(training) => {
+            let snapshot = state.snapshot().await;
+            let _ = state.ws_tx.send(WsMessage::Snapshot {
+                snapshot: snapshot.clone(),
+            });
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "training": training,
+                    "snapshot": snapshot,
+                })),
+            )
+        }
+        Err(err) => {
+            let status = if err.contains("not configured") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (status, Json(json!({ "error": err })))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -1721,5 +1761,115 @@ mod tests {
         let b4 = json_body(r4).await;
         assert_eq!(b4["assistant_state"], "listening");
         assert_eq!(b4["changed"], true);
+    }
+
+    #[tokio::test]
+    async fn training_mode_unconfigured_reports_unavailable_and_errors() {
+        let app = test_app();
+
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/training/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_body = json_body(status_resp).await;
+        assert_eq!(status_body["available"], false);
+        assert_eq!(status_body["enabled"], false);
+        assert_eq!(status_body["clips_count"], 0);
+        assert_eq!(status_body["disk_mb"], 0.0);
+
+        let toggle_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/training/toggle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggle_resp.status(), StatusCode::BAD_REQUEST);
+        let toggle_body = json_body(toggle_resp).await;
+        assert!(toggle_body["error"].is_string());
+    }
+
+    #[tokio::test]
+    async fn training_mode_toggle_spawns_and_stops_configured_command() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let inbox = std::env::temp_dir().join(format!("deck-training-inbox-test-{unique}"));
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join("utt_001.wav"), vec![0u8; 2048]).unwrap();
+        std::fs::write(inbox.join("utt_001.json"), b"{}").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        cfg.training.command = Some("sleep".into());
+        cfg.training.args = vec!["5".into()];
+        cfg.training.inbox_dir = Some(inbox.to_string_lossy().into_owned());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let state = AppState::new(&cfg, harness, false);
+        let app = build_router(state);
+
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/training/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_body = json_body(st_resp).await;
+        assert_eq!(st_body["available"], true);
+        assert_eq!(st_body["enabled"], false);
+        assert_eq!(st_body["clips_count"], 1);
+        assert!(st_body["disk_mb"].as_f64().unwrap() > 0.0);
+
+        let on_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/training/toggle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(on_resp.status(), StatusCode::OK);
+        let on_body = json_body(on_resp).await;
+        assert_eq!(on_body["training"]["enabled"], true);
+        assert_eq!(on_body["snapshot"]["training"]["enabled"], true);
+
+        let off_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/training/toggle")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(off_resp.status(), StatusCode::OK);
+        let off_body = json_body(off_resp).await;
+        assert_eq!(off_body["training"]["enabled"], false);
+        assert_eq!(off_body["snapshot"]["training"]["enabled"], false);
+
+        let _ = std::fs::remove_dir_all(&inbox);
     }
 }

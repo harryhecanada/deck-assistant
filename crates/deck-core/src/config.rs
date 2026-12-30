@@ -26,6 +26,8 @@ pub struct AppConfig {
     pub ipc: IpcConfig,
     pub web: WebConfig,
     pub home_assistant: HomeAssistantConfig,
+    #[serde(default)]
+    pub training: TrainingConfig,
 }
 
 impl Default for AppConfig {
@@ -38,6 +40,7 @@ impl Default for AppConfig {
             ipc: IpcConfig::default(),
             web: WebConfig::default(),
             home_assistant: HomeAssistantConfig::default(),
+            training: TrainingConfig::default(),
         }
     }
 }
@@ -211,6 +214,15 @@ impl Default for WebConfig {
 pub struct HomeAssistantConfig {
     pub url: Option<String>,
     pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TrainingConfig {
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub inbox_dir: Option<String>,
 }
 
 #[cfg(test)]

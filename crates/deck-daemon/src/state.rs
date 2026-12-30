@@ -1,16 +1,18 @@
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deck_audio_in::{ChimeKind, ChimePlayer};
 use deck_core::{
     Alarm, AppConfig, AssistantState, ConversationTurn, DeviceState, HarnessKind, SmartDomain,
-    SmartEntity, Timer, TimerStatus, UiSnapshot, API_VERSION,
+    SmartEntity, Timer, TimerStatus, TrainingConfig, TrainingStatus, UiSnapshot, API_VERSION,
 };
 use deck_harness::AgentHarness;
 use deck_session::detect_current_session;
 use serde::Serialize;
 use serde_json::json;
-use tokio::sync::{broadcast, RwLock};
+use tokio::process::{Child, Command};
+use tokio::sync::{broadcast, Mutex, RwLock};
 
 use crate::hardware;
 
@@ -68,6 +70,8 @@ pub struct AppState {
     pub ws_tx: broadcast::Sender<WsMessage>,
     pub hardware_enabled: bool,
     pub ui_dir: Option<String>,
+    pub training_cfg: TrainingConfig,
+    pub training_child: Mutex<Option<Child>>,
 }
 
 impl AppState {
@@ -129,10 +133,132 @@ impl AppState {
             ws_tx,
             hardware_enabled,
             ui_dir,
+            training_cfg: cfg.training.clone(),
+            training_child: Mutex::new(None),
         })
     }
 
+    pub async fn training_status(&self) -> TrainingStatus {
+        let available = self
+            .training_cfg
+            .command
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+
+        let enabled = {
+            let mut guard = self.training_child.lock().await;
+            match guard.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(None) => true,
+                    _ => {
+                        *guard = None;
+                        false
+                    }
+                },
+                None => false,
+            }
+        };
+
+        let mut clips_count = 0usize;
+        let mut total_bytes = 0u64;
+        if let Some(dir) = self
+            .training_cfg
+            .inbox_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if name.starts_with("utt_") && name.ends_with(".wav") {
+                        clips_count += 1;
+                        if let Ok(meta) = entry.metadata() {
+                            total_bytes += meta.len();
+                        }
+                    } else if name.starts_with("utt_") && name.ends_with(".json") {
+                        if let Ok(meta) = entry.metadata() {
+                            total_bytes += meta.len();
+                        }
+                    }
+                }
+            }
+        }
+
+        let disk_mb = (total_bytes as f64 / (1024.0 * 1024.0)) as f32;
+        TrainingStatus {
+            available,
+            enabled,
+            clips_count,
+            disk_mb,
+            inbox_dir: self.training_cfg.inbox_dir.clone(),
+        }
+    }
+
+    pub async fn set_training_enabled(&self, enabled: bool) -> Result<TrainingStatus, String> {
+        if enabled {
+            let cmd = self
+                .training_cfg
+                .command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "training mode is not configured".to_string())?;
+
+            {
+                let mut guard = self.training_child.lock().await;
+                if let Some(child) = guard.as_mut() {
+                    if matches!(child.try_wait(), Ok(None)) {
+                        drop(guard);
+                        return Ok(self.training_status().await);
+                    }
+                    *guard = None;
+                }
+
+                if let Some(dir) = self
+                    .training_cfg
+                    .inbox_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| format!("failed to create training inbox_dir {dir}: {e}"))?;
+                }
+
+                let child = Command::new(cmd)
+                    .args(&self.training_cfg.args)
+                    .kill_on_drop(true)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("failed to spawn training command '{cmd}': {e}"))?;
+                *guard = Some(child);
+            }
+        } else {
+            let maybe_child = {
+                let mut guard = self.training_child.lock().await;
+                guard.take()
+            };
+            if let Some(mut child) = maybe_child {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+
+        Ok(self.training_status().await)
+    }
+
     pub async fn snapshot(&self) -> UiSnapshot {
+        let training = self.training_status().await;
         let hub = self.hub.read().await;
         let session = detect_current_session()
             .map(|m| m.as_str().to_string())
@@ -165,6 +291,7 @@ impl AppState {
             ha_connected,
             ha_url: hub.ha_url.clone(),
             media_ducked: hub.media_ducked,
+            training,
         }
     }
 

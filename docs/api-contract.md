@@ -177,6 +177,22 @@ Record a new labeled audio sample via `deck-mic record-sample`.
 
 ---
 
+### Training Mode
+
+#### `GET /api/training/status`
+Return current status of the configured `[training]` capture process and optional inbox stats.
+
+- **Response (`200 OK`):** `{ "available": false, "enabled": false, "clips_count": 0, "disk_mb": 0.0, "inbox_dir": null }`
+
+#### `POST /api/training/toggle`
+Start or stop the configured `[training]` command (`command` + `args`) and broadcast an updated `snapshot`.
+
+- **Request:** `{ "enabled": true }`
+- **Response (`200 OK`):** `{ "training": { ... }, "snapshot": { ... } }`
+- **Errors:** `400 Bad Request` (not configured), `500 Internal Server Error` (spawn or inbox creation failure)
+
+---
+
 ## WebSocket Contract (`GET /ws`)
 
 On connect, the server immediately sends a `snapshot` event, then streams live updates as JSON objects tagged by `"type"`:

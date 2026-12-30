@@ -109,6 +109,16 @@ fn default_api_version() -> u32 {
     API_VERSION
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TrainingStatus {
+    pub available: bool,
+    pub enabled: bool,
+    pub clips_count: usize,
+    pub disk_mb: f32,
+    pub inbox_dir: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiSnapshot {
     #[serde(default = "default_api_version")]
@@ -128,6 +138,8 @@ pub struct UiSnapshot {
     pub ha_connected: bool,
     pub ha_url: Option<String>,
     pub media_ducked: bool,
+    #[serde(default)]
+    pub training: TrainingStatus,
 }
 
 #[cfg(test)]
@@ -175,6 +187,7 @@ mod tests {
             ha_connected: false,
             ha_url: None,
             media_ducked: false,
+            training: TrainingStatus::default(),
         };
         let raw = serde_json::to_string(&snap).unwrap();
         let parsed: UiSnapshot = serde_json::from_str(&raw).unwrap();
