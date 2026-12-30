@@ -6070,4 +6070,46 @@ mod tests {
 
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
+
+    #[tokio::test]
+    async fn approval_respond_returns_502_and_preserves_pending_on_harness_error() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = Box::new(ApprovalMockHarness {
+            events: Vec::new(),
+            acked: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            responded: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            respond_ok: false,
+        });
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        state
+            .upsert_pending_approval(PendingApproval::from_request(
+                sample_approval_request("req-err"),
+                unix_now_f64(),
+            ))
+            .await;
+        let app = build_router(Arc::clone(&state));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/approvals/respond")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "request_id": "req-err", "choice": "once" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let pending = state.pending_approvals.read().await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request_id, "req-err");
+        drop(pending);
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
 }

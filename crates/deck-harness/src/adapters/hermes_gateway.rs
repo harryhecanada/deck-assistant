@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -8,7 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -23,10 +25,17 @@ const DEFAULT_SESSION_IDLE_SECS: u64 = 900;
 const GATEWAY_SUBPROTOCOL: &str = "hermes-gateway-v1";
 const TICKET_SUBPROTOCOL_PREFIX: &str = "hermes-gateway-ticket.";
 const VALID_APPROVAL_CHOICES: &[&str] = &["once", "session", "always", "deny"];
+const APPROVAL_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 static INPUT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct WsRpcRequest {
+    id: u64,
+    payload: Value,
+    reply: oneshot::Sender<Result<Value, HarnessError>>,
+}
 
 #[derive(Debug, Clone)]
 struct HandshakeInfo {
@@ -46,6 +55,7 @@ pub struct HermesGatewayHarness {
     socket_path: PathBuf,
     session_idle_timeout: Duration,
     cached_session: Mutex<Option<CachedSession>>,
+    live_ws_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<WsRpcRequest>>>>,
 }
 
 impl HermesGatewayHarness {
@@ -56,6 +66,7 @@ impl HermesGatewayHarness {
             socket_path,
             session_idle_timeout: idle,
             cached_session: Mutex::new(None),
+            live_ws_senders: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -161,6 +172,17 @@ impl HermesGatewayHarness {
         }
     }
 
+    pub fn build_client_capabilities_request(id: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "client.capabilities",
+            "params": {
+                "server_requests": true,
+            }
+        })
+    }
+
     pub fn build_approval_received_request(id: u64, session_id: &str, request_id: &str) -> Value {
         json!({
             "jsonrpc": "2.0",
@@ -204,11 +226,93 @@ impl HermesGatewayHarness {
         }))
     }
 
+    fn parse_ack_approval_response(resp: &Value) -> Result<bool, HarnessError> {
+        if let Some(err) = resp.get("error") {
+            return Err(HarnessError::Protocol(format!(
+                "approval.received failed: {err}"
+            )));
+        }
+        if resp.get("ok") == Some(&Value::Bool(false)) {
+            return Err(HarnessError::Protocol(
+                "approval.received returned ok: false".into(),
+            ));
+        }
+        let result = resp.get("result").ok_or_else(|| {
+            HarnessError::Protocol("approval.received response missing `result`".into())
+        })?;
+        if result.get("ok") == Some(&Value::Bool(false)) {
+            return Err(HarnessError::Protocol(
+                "approval.received result returned ok: false".into(),
+            ));
+        }
+        result
+            .get("acknowledged")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                HarnessError::Protocol(
+                    "approval.received response missing boolean `result.acknowledged`".into(),
+                )
+            })
+    }
+
+    fn parse_respond_approval_response(resp: &Value) -> Result<usize, HarnessError> {
+        if let Some(err) = resp.get("error") {
+            return Err(HarnessError::Protocol(format!(
+                "approval.respond failed: {err}"
+            )));
+        }
+        if resp.get("ok") == Some(&Value::Bool(false)) {
+            return Err(HarnessError::Protocol(
+                "approval.respond returned ok: false".into(),
+            ));
+        }
+        let result = resp.get("result").ok_or_else(|| {
+            HarnessError::Protocol("approval.respond response missing `result`".into())
+        })?;
+        if result.get("ok") == Some(&Value::Bool(false)) {
+            return Err(HarnessError::Protocol(
+                "approval.respond result returned ok: false".into(),
+            ));
+        }
+        let resolved = result
+            .get("resolved")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                HarnessError::Protocol(
+                    "approval.respond response missing numeric `result.resolved`".into(),
+                )
+            })?;
+        Ok(resolved as usize)
+    }
+
+    fn json_id_to_string(val: &Value) -> Option<String> {
+        if let Some(s) = val.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+        val.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| val.as_i64().map(|n| n.to_string()))
+    }
+
     fn parse_approval_request(
         payload: Option<&Value>,
         session_id: &str,
     ) -> Option<ApprovalRequest> {
         let p = payload?;
+        let payload_session_id = p
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(psid) = payload_session_id {
+            if !session_id.is_empty() && psid != session_id {
+                return None;
+            }
+        }
         let request_id = p
             .get("request_id")
             .and_then(Value::as_str)
@@ -248,13 +352,7 @@ impl HermesGatewayHarness {
             .get("smart_denied")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let resolved_session_id = p
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(session_id)
-            .to_string();
+        let resolved_session_id = payload_session_id.unwrap_or(session_id).to_string();
 
         Some(ApprovalRequest {
             request_id,
@@ -308,6 +406,58 @@ impl HermesGatewayHarness {
         Some((event_name, session_id, payload))
     }
 
+    fn parse_cancel_events(
+        event_name: &str,
+        payload: Option<&Value>,
+        server_req_to_approval_id: &mut HashMap<String, String>,
+    ) -> Vec<HarnessEvent> {
+        let Some(p) = payload else {
+            return Vec::new();
+        };
+        match event_name {
+            "request.cancel" => {
+                let mapped = p
+                    .get("id")
+                    .and_then(Self::json_id_to_string)
+                    .and_then(|srq_id| server_req_to_approval_id.remove(&srq_id));
+                let request_id = mapped.or_else(|| {
+                    p.get("request_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                });
+                request_id
+                    .map(|request_id| HarnessEvent::ApprovalCancelled { request_id })
+                    .into_iter()
+                    .collect()
+            }
+            "approval.cancelled" => {
+                if let Some(arr) = p.get("request_ids").and_then(Value::as_array) {
+                    return arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|request_id| HarnessEvent::ApprovalCancelled {
+                            request_id: request_id.to_string(),
+                        })
+                        .collect();
+                }
+                p.get("request_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|request_id| HarnessEvent::ApprovalCancelled {
+                        request_id: request_id.to_string(),
+                    })
+                    .into_iter()
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub fn parse_gateway_event(frame: &Value) -> Option<HarnessEvent> {
         let (event_name, session_id, payload) = Self::extract_event_fields(frame)?;
 
@@ -352,28 +502,51 @@ impl HermesGatewayHarness {
                 Some(HarnessEvent::ApprovalRequest(req))
             }
             "request.cancel" | "approval.cancelled" => {
-                let request_id = payload
-                    .and_then(|p| p.get("request_id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?
-                    .to_string();
-                Some(HarnessEvent::ApprovalCancelled { request_id })
+                let mut map = HashMap::new();
+                Self::parse_cancel_events(event_name, payload, &mut map)
+                    .into_iter()
+                    .next()
             }
             _ => None,
         }
     }
 
+    #[cfg(test)]
     fn parse_gateway_event_for_session(
         frame: &Value,
         target_session_id: &str,
         streamed_any_delta: &mut bool,
+    ) -> Vec<HarnessEvent> {
+        let mut map = HashMap::new();
+        Self::parse_gateway_event_for_session_with_map(
+            frame,
+            target_session_id,
+            streamed_any_delta,
+            &mut map,
+        )
+    }
+
+    fn parse_gateway_event_for_session_with_map(
+        frame: &Value,
+        target_session_id: &str,
+        streamed_any_delta: &mut bool,
+        server_req_to_approval_id: &mut HashMap<String, String>,
     ) -> Vec<HarnessEvent> {
         let Some((event_name, event_sid, payload)) = Self::extract_event_fields(frame) else {
             return Vec::new();
         };
         if let Some(sid) = event_sid {
             if sid != target_session_id {
+                return Vec::new();
+            }
+        }
+        if let Some(payload_sid) = payload
+            .and_then(|p| p.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if payload_sid != target_session_id {
                 return Vec::new();
             }
         }
@@ -424,14 +597,18 @@ impl HermesGatewayHarness {
             }
             "approval" | "approval.request" => {
                 let sid = event_sid.unwrap_or(target_session_id);
-                Self::parse_approval_request(payload, sid)
-                    .map(HarnessEvent::ApprovalRequest)
-                    .into_iter()
-                    .collect()
+                let Some(req) = Self::parse_approval_request(payload, sid) else {
+                    return Vec::new();
+                };
+                if let Some(srq_id) = frame.get("id").and_then(Self::json_id_to_string) {
+                    server_req_to_approval_id.insert(srq_id, req.request_id.clone());
+                }
+                vec![HarnessEvent::ApprovalRequest(req)]
             }
-            "tool.start" | "turn.error" | "request.cancel" | "approval.cancelled" => {
-                Self::parse_gateway_event(frame).into_iter().collect()
+            "request.cancel" | "approval.cancelled" => {
+                Self::parse_cancel_events(event_name, payload, server_req_to_approval_id)
             }
+            "tool.start" | "turn.error" => Self::parse_gateway_event(frame).into_iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -539,11 +716,99 @@ impl HermesGatewayHarness {
             .headers_mut()
             .insert("Sec-WebSocket-Protocol", header_value);
 
-        let (ws, _resp) = tokio_tungstenite::connect_async(request)
+        let (mut ws, _resp) = tokio_tungstenite::connect_async(request)
             .await
             .map_err(|err| HarnessError::WebSocket(err.to_string()))?;
 
+        let cap_req = Self::build_client_capabilities_request(0);
+        match Self::rpc_call_raw(&mut ws, 0, cap_req).await {
+            Ok(frame) => {
+                if let Some(err) = frame.get("error") {
+                    tracing::debug!(error = %err, "client.capabilities returned error; continuing");
+                }
+            }
+            Err(HarnessError::Protocol(msg)) => {
+                tracing::debug!(error = %msg, "client.capabilities unsupported; continuing");
+            }
+            Err(err) => return Err(err),
+        }
+
         Ok((ws, info))
+    }
+
+    async fn rpc_call_raw(
+        ws: &mut WsStream,
+        id: u64,
+        payload: Value,
+    ) -> Result<Value, HarnessError> {
+        ws.send(Message::Text(payload.to_string().into()))
+            .await
+            .map_err(|err| HarnessError::WebSocket(err.to_string()))?;
+
+        while let Some(msg) = ws.next().await {
+            let msg = msg.map_err(|err| HarnessError::WebSocket(err.to_string()))?;
+            let Message::Text(text) = msg else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&text)?;
+            if frame.get("method").is_some() {
+                continue;
+            }
+            if frame.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            return Ok(frame);
+        }
+
+        Err(HarnessError::Protocol(format!(
+            "WebSocket closed before response to request id {id}"
+        )))
+    }
+
+    async fn send_ws_rpc(
+        &self,
+        session_id: &str,
+        id: u64,
+        payload: Value,
+    ) -> Result<Value, HarnessError> {
+        let live_sender = self
+            .live_ws_senders
+            .lock()
+            .await
+            .get(session_id)
+            .cloned();
+
+        if let Some(tx) = live_sender {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(WsRpcRequest {
+                    id,
+                    payload: payload.clone(),
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                return match tokio::time::timeout(APPROVAL_RPC_TIMEOUT, reply_rx).await {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(_)) => Err(HarnessError::Protocol(
+                        "live WebSocket closed before RPC response".into(),
+                    )),
+                    Err(_) => Err(HarnessError::Protocol(
+                        "timed out waiting for WebSocket RPC response".into(),
+                    )),
+                };
+            }
+        }
+
+        // Fall back to a transient WebSocket connection when no live turn WS is open.
+        let (mut ws, _info) = self.connect_ws().await?;
+        let res = tokio::time::timeout(APPROVAL_RPC_TIMEOUT, Self::rpc_call_raw(&mut ws, id, payload))
+            .await
+            .map_err(|_| {
+                HarnessError::Protocol("timed out waiting for transient WebSocket RPC response".into())
+            })?;
+        let _ = ws.close(None).await;
+        res
     }
 
     async fn rpc_call(
@@ -558,28 +823,11 @@ impl HermesGatewayHarness {
             "method": method,
             "params": params
         });
-        ws.send(Message::Text(payload.to_string().into()))
-            .await
-            .map_err(|err| HarnessError::WebSocket(err.to_string()))?;
-
-        while let Some(msg) = ws.next().await {
-            let msg = msg.map_err(|err| HarnessError::WebSocket(err.to_string()))?;
-            let Message::Text(text) = msg else {
-                continue;
-            };
-            let frame: Value = serde_json::from_str(&text)?;
-            if frame.get("id").and_then(Value::as_u64) != Some(id) {
-                continue;
-            }
-            if let Some(err) = frame.get("error") {
-                return Err(HarnessError::Protocol(format!("{method} failed: {err}")));
-            }
-            return Ok(frame.get("result").cloned().unwrap_or(Value::Null));
+        let frame = Self::rpc_call_raw(ws, id, payload).await?;
+        if let Some(err) = frame.get("error") {
+            return Err(HarnessError::Protocol(format!("{method} failed: {err}")));
         }
-
-        Err(HarnessError::Protocol(format!(
-            "WebSocket closed before response to {method}"
-        )))
+        Ok(frame.get("result").cloned().unwrap_or(Value::Null))
     }
 
     fn parse_session_info(val: &Value) -> Result<SessionInfo, HarnessError> {
@@ -698,17 +946,8 @@ impl AgentHarness for HermesGatewayHarness {
     async fn ack_approval(&self, session_id: &str, request_id: &str) -> Result<bool, HarnessError> {
         let id = INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
         let req = Self::build_approval_received_request(id, session_id, request_id);
-        let resp = self.control_query(req).await?;
-        if let Some(err) = resp.get("error") {
-            return Err(HarnessError::Protocol(format!(
-                "approval.received failed: {err}"
-            )));
-        }
-        Ok(resp
-            .get("result")
-            .and_then(|r| r.get("acknowledged"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false))
+        let resp = self.send_ws_rpc(session_id, id, req).await?;
+        Self::parse_ack_approval_response(&resp)
     }
 
     async fn respond_approval(
@@ -720,17 +959,8 @@ impl AgentHarness for HermesGatewayHarness {
     ) -> Result<usize, HarnessError> {
         let id = INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
         let req = Self::build_approval_respond_request(id, session_id, request_id, choice, reason)?;
-        let resp = self.control_query(req).await?;
-        if let Some(err) = resp.get("error") {
-            return Err(HarnessError::Protocol(format!(
-                "approval.respond failed: {err}"
-            )));
-        }
-        Ok(resp
-            .get("result")
-            .and_then(|r| r.get("resolved"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize)
+        let resp = self.send_ws_rpc(session_id, id, req).await?;
+        Self::parse_respond_approval_response(&resp)
     }
 }
 
@@ -762,39 +992,100 @@ impl SessionHarness for HermesGatewayHarness {
 
         let target_session_id = req.session_id;
         let _profile_id = info.profile_id;
+        let (rpc_tx, mut rpc_rx) = mpsc::unbounded_channel::<WsRpcRequest>();
+        let live_ws_senders = Arc::clone(&self.live_ws_senders);
+        live_ws_senders
+            .lock()
+            .await
+            .insert(target_session_id.clone(), rpc_tx.clone());
+
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
             let mut streamed_any_delta = false;
-            while let Some(msg) = ws.next().await {
-                match msg {
-                    Ok(Message::Text(text)) => {
-                        if let Ok(frame) = serde_json::from_str::<Value>(&text) {
-                            let events = Self::parse_gateway_event_for_session(
-                                &frame,
-                                &target_session_id,
-                                &mut streamed_any_delta,
-                            );
-                            for ev in events {
-                                let terminal =
-                                    matches!(ev, HarnessEvent::Done | HarnessEvent::Error(_));
-                                if tx.send(ev).await.is_err() || terminal {
-                                    let _ = ws.close(None).await;
-                                    return;
-                                }
+            let mut server_req_to_approval_id: HashMap<String, String> = HashMap::new();
+            let mut pending_rpcs: HashMap<u64, oneshot::Sender<Result<Value, HarnessError>>> =
+                HashMap::new();
+
+            loop {
+                tokio::select! {
+                    maybe_rpc = rpc_rx.recv() => {
+                        if let Some(rpc_req) = maybe_rpc {
+                            if let Err(err) = ws
+                                .send(Message::Text(rpc_req.payload.to_string().into()))
+                                .await
+                            {
+                                let _ = rpc_req.reply.send(Err(HarnessError::WebSocket(err.to_string())));
+                                break;
                             }
+                            pending_rpcs.insert(rpc_req.id, rpc_req.reply);
                         }
                     }
-                    Ok(Message::Close(_)) => {
-                        break;
+                    maybe_msg = ws.next() => {
+                        match maybe_msg {
+                            Some(Ok(Message::Text(text))) => {
+                                if let Ok(frame) = serde_json::from_str::<Value>(&text) {
+                                    if frame.get("method").is_none() {
+                                        if let Some(resp_id) = frame.get("id").and_then(Value::as_u64) {
+                                            if let Some(reply) = pending_rpcs.remove(&resp_id) {
+                                                let _ = reply.send(Ok(frame));
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    let events = Self::parse_gateway_event_for_session_with_map(
+                                        &frame,
+                                        &target_session_id,
+                                        &mut streamed_any_delta,
+                                        &mut server_req_to_approval_id,
+                                    );
+                                    for ev in events {
+                                        let terminal =
+                                            matches!(ev, HarnessEvent::Done | HarnessEvent::Error(_));
+                                        if tx.send(ev).await.is_err() || terminal {
+                                            let _ = ws.close(None).await;
+                                            for (_, reply) in pending_rpcs.drain() {
+                                                let _ = reply.send(Err(HarnessError::Protocol(
+                                                    "WebSocket closed before RPC response".into(),
+                                                )));
+                                            }
+                                            let mut senders = live_ws_senders.lock().await;
+                                            if senders
+                                                .get(&target_session_id)
+                                                .is_some_and(|cur| cur.same_channel(&rpc_tx))
+                                            {
+                                                senders.remove(&target_session_id);
+                                            }
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) | None => {
+                                break;
+                            }
+                            Some(Err(err)) => {
+                                let _ = tx.send(HarnessEvent::Error(err.to_string())).await;
+                                break;
+                            }
+                            Some(Ok(_)) => {}
+                        }
                     }
-                    Err(err) => {
-                        let _ = tx.send(HarnessEvent::Error(err.to_string())).await;
-                        break;
-                    }
-                    _ => {}
                 }
             }
+
             let _ = ws.close(None).await;
+            for (_, reply) in pending_rpcs.drain() {
+                let _ = reply.send(Err(HarnessError::Protocol(
+                    "WebSocket closed before RPC response".into(),
+                )));
+            }
+            let mut senders = live_ws_senders.lock().await;
+            if senders
+                .get(&target_session_id)
+                .is_some_and(|cur| cur.same_channel(&rpc_tx))
+            {
+                senders.remove(&target_session_id);
+            }
         });
 
         Ok(rx)
@@ -1214,6 +1505,217 @@ mod tests {
             "always_allow",
             None
         )
+        .is_err());
+    }
+
+    #[test]
+    fn builds_client_capabilities_request() {
+        assert_eq!(
+            HermesGatewayHarness::build_client_capabilities_request(0),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "client.capabilities",
+                "params": {
+                    "server_requests": true,
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn maps_request_cancel_srq_id_back_to_approval_request_id() {
+        let mut streamed = false;
+        let mut map = HashMap::new();
+        let approval_events = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "srq-42",
+                "method": "approval",
+                "params": {
+                    "session_id": "sid-1",
+                    "request_id": "req-abc",
+                    "command": "ls",
+                }
+            }),
+            "sid-1",
+            &mut streamed,
+            &mut map,
+        );
+        assert_eq!(approval_events.len(), 1);
+        assert_eq!(map.get("srq-42").map(String::as_str), Some("req-abc"));
+
+        let cancel_events = HermesGatewayHarness::parse_gateway_event_for_session_with_map(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "request.cancel",
+                "params": {
+                    "session_id": "sid-1",
+                    "id": "srq-42",
+                }
+            }),
+            "sid-1",
+            &mut streamed,
+            &mut map,
+        );
+        assert_eq!(
+            cancel_events,
+            vec![HarnessEvent::ApprovalCancelled {
+                request_id: "req-abc".into()
+            }]
+        );
+        assert!(!map.contains_key("srq-42"));
+    }
+
+    #[test]
+    fn parses_plural_approval_cancelled_request_ids() {
+        let mut streamed = false;
+        let events = HermesGatewayHarness::parse_gateway_event_for_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "approval.cancelled",
+                    "session_id": "sid-1",
+                    "payload": {
+                        "request_ids": ["r1", "  ", "r2"]
+                    }
+                }
+            }),
+            "sid-1",
+            &mut streamed,
+        );
+        assert_eq!(
+            events,
+            vec![
+                HarnessEvent::ApprovalCancelled {
+                    request_id: "r1".into()
+                },
+                HarnessEvent::ApprovalCancelled {
+                    request_id: "r2".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn filters_out_mismatched_payload_session_id() {
+        let mut streamed = false;
+        let approval_events = HermesGatewayHarness::parse_gateway_event_for_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "approval.request",
+                    "payload": {
+                        "session_id": "other-sid",
+                        "request_id": "req-leak",
+                        "command": "echo nope",
+                    }
+                }
+            }),
+            "sid-1",
+            &mut streamed,
+        );
+        assert!(approval_events.is_empty());
+
+        assert!(HermesGatewayHarness::parse_approval_request(
+            Some(&json!({
+                "session_id": "other-sid",
+                "request_id": "req-leak",
+                "command": "echo nope",
+            })),
+            "sid-1"
+        )
+        .is_none());
+
+        let delta_events = HermesGatewayHarness::parse_gateway_event_for_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.delta",
+                    "payload": {
+                        "session_id": "other-sid",
+                        "text": "should not leak",
+                    }
+                }
+            }),
+            "sid-1",
+            &mut streamed,
+        );
+        assert!(delta_events.is_empty());
+        assert!(!streamed);
+    }
+
+    #[test]
+    fn parses_ack_and_respond_approval_responses_strictly() {
+        assert_eq!(
+            HermesGatewayHarness::parse_ack_approval_response(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": { "acknowledged": true }
+            }))
+            .unwrap(),
+            true
+        );
+        assert!(HermesGatewayHarness::parse_ack_approval_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32000, "message": "nope" }
+        }))
+        .is_err());
+        assert!(HermesGatewayHarness::parse_ack_approval_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "ok": false,
+            "result": { "acknowledged": true }
+        }))
+        .is_err());
+        assert!(HermesGatewayHarness::parse_ack_approval_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 1
+        }))
+        .is_err());
+        assert!(HermesGatewayHarness::parse_ack_approval_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {}
+        }))
+        .is_err());
+
+        assert_eq!(
+            HermesGatewayHarness::parse_respond_approval_response(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": { "resolved": 1 }
+            }))
+            .unwrap(),
+            1
+        );
+        assert!(HermesGatewayHarness::parse_respond_approval_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": { "code": -32000, "message": "failed" }
+        }))
+        .is_err());
+        assert!(HermesGatewayHarness::parse_respond_approval_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "ok": false,
+            "result": { "resolved": 1 }
+        }))
+        .is_err());
+        assert!(HermesGatewayHarness::parse_respond_approval_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 2
+        }))
+        .is_err());
+        assert!(HermesGatewayHarness::parse_respond_approval_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": { "resolved": "1" }
+        }))
         .is_err());
     }
 }
