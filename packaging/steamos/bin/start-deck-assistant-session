@@ -7,21 +7,10 @@ systemctl --user reset-failed 2>/dev/null || true
 
 export DECK_ASSISTANT_SESSION=1
 export XDG_CURRENT_DESKTOP=deck-assistant
-export XDG_SESSION_TYPE=wayland
 
-dbus-update-activation-environment --systemd \
-    DECK_ASSISTANT_SESSION \
-    XDG_CURRENT_DESKTOP \
-    XDG_SESSION_TYPE \
-    XDG_RUNTIME_DIR \
-    PATH 2>/dev/null || true
-
-systemctl --user import-environment \
-    DECK_ASSISTANT_SESSION \
-    XDG_CURRENT_DESKTOP \
-    XDG_SESSION_TYPE \
-    XDG_RUNTIME_DIR \
-    PATH
+XDG_VARS=$(env | grep ^XDG_ | cut -d = -f 1 || true)
+dbus-update-activation-environment --systemd DESKTOP_SESSION DECK_ASSISTANT_SESSION ${XDG_VARS} 2>/dev/null || true
+systemctl --user import-environment DESKTOP_SESSION DECK_ASSISTANT_SESSION PATH ${XDG_VARS}
 
 trap 'systemctl --user stop deck-assistant-session.target' HUP INT TERM
 

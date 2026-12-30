@@ -8,6 +8,8 @@ Wants=deck-assistant-voice.service
 Type=simple
 Environment=DECK_ASSISTANT_SESSION=1
 Environment=MOZ_ENABLE_WAYLAND=0
+UnsetEnvironment=DISPLAY XAUTHORITY
+Slice=session.slice
 ExecStartPre=/bin/bash -c 'mkdir -p "$HOME/.local/share/deck-assistant/firefox-profile"; printf "user_pref(\"browser.sessionstore.resume_from_crash\", false);\nuser_pref(\"browser.shell.checkDefaultBrowser\", false);\nuser_pref(\"browser.startup.homepage_override.mstone\", \"ignore\");\nuser_pref(\"datareporting.policy.firstRunURL\", \"\");\n" > "$HOME/.local/share/deck-assistant/firefox-profile/user.js"; for i in $(seq 1 30); do curl -sf http://127.0.0.1:8930/api/snapshot >/dev/null 2>&1 && exit 0; sleep 0.25; done; exit 0'
 ExecStart=/usr/bin/gamescope --generate-drm-mode fixed --default-touch-mode 4 --hide-cursor-delay 3000 -W 1280 -H 800 -w 1280 -h 800 -f -O *,eDP-1 -- /usr/bin/firefox --no-remote --profile %h/.local/share/deck-assistant/firefox-profile --kiosk http://127.0.0.1:8930
 Restart=on-failure
