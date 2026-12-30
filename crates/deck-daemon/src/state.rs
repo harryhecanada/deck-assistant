@@ -24,6 +24,7 @@ use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 
 use crate::hardware;
 use crate::hs_services::HsServicesClient;
+use crate::voice_feedback::VoiceFeedbackRuntime;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -76,6 +77,18 @@ pub enum WsMessage {
         active_turn_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_window_deadline: Option<f64>,
+    },
+    VoiceFeedback {
+        turn_id: u64,
+        stage: String,
+        elapsed_ms: u64,
+        attempt: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cue: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_delay_ms: Option<u64>,
     },
 }
 
@@ -323,6 +336,7 @@ pub struct AppState {
     pub continuous_voice: Mutex<ContinuousVoiceRuntime>,
     pub control_tx: mpsc::UnboundedSender<ControlFrame>,
     pub hs_services: Arc<HsServicesClient>,
+    pub voice_feedback: Arc<VoiceFeedbackRuntime>,
 }
 
 impl AppState {
@@ -445,6 +459,7 @@ impl AppState {
             continuous_voice: Mutex::new(ContinuousVoiceRuntime::default()),
             control_tx,
             hs_services: Arc::new(HsServicesClient::from_env()),
+            voice_feedback: crate::voice_feedback::new_shared_default(),
         })
     }
 

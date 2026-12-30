@@ -5,6 +5,7 @@ mod ipc;
 mod smarthome;
 mod state;
 mod tts_cache;
+mod voice_feedback;
 mod web;
 
 use std::path::PathBuf;

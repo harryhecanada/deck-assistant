@@ -111,6 +111,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/voice/floor", get(get_voice_floor))
         .route("/api/voice/control", post(post_voice_control))
         .route("/api/voice/hs/status", get(get_voice_hs_status))
+        .route(
+            "/api/voice/feedback/settings",
+            get(get_voice_feedback_settings).post(post_voice_feedback_settings),
+        )
         .route("/api/voice/vad", get(get_voice_vad).post(post_voice_vad))
         .route(
             "/api/voice/settings",
@@ -752,6 +756,75 @@ async fn get_voice_hs_status(
     Json(state.hs_services.status().await)
 }
 
+async fn get_voice_feedback_settings(
+    State(state): State<Arc<AppState>>,
+) -> Json<crate::voice_feedback::VoiceFeedbackSettingsResponse> {
+    Json(state.voice_feedback.settings_response().await)
+}
+
+async fn post_voice_feedback_settings(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<crate::voice_feedback::VoiceFeedbackPatch>,
+) -> Json<crate::voice_feedback::VoiceFeedbackSettingsResponse> {
+    Json(state.voice_feedback.apply_patch(patch).await)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_voice_feedback(
+    state: &Arc<AppState>,
+    sse_tx: Option<&mpsc::Sender<Result<Event, Infallible>>>,
+    gen: u64,
+    turn_id: u64,
+    stage: &str,
+    elapsed_ms: u64,
+    attempt: u32,
+    text: Option<String>,
+    cue: Option<String>,
+    next_delay_ms: Option<u64>,
+) -> bool {
+    let ev = crate::voice_feedback::VoiceFeedbackEvent {
+        turn_id,
+        stage: stage.to_string(),
+        elapsed_ms,
+        attempt,
+        text: text.clone(),
+        cue: cue.clone(),
+        next_delay_ms,
+        ts: unix_now_f64(),
+    };
+    if !state.voice_feedback.record_event_if_current(gen, ev).await {
+        return false;
+    }
+    let _ = state.ws_tx.send(WsMessage::VoiceFeedback {
+        turn_id,
+        stage: stage.to_string(),
+        elapsed_ms,
+        attempt,
+        text: text.clone(),
+        cue: cue.clone(),
+        next_delay_ms,
+    });
+    if let Some(tx) = sse_tx {
+        let mut payload = json!({
+            "turn_id": turn_id,
+            "stage": stage,
+            "elapsed_ms": elapsed_ms,
+            "attempt": attempt,
+        });
+        if let Some(ref t) = text {
+            payload["text"] = json!(t);
+        }
+        if let Some(ref c) = cue {
+            payload["cue"] = json!(c);
+        }
+        if let Some(d) = next_delay_ms {
+            payload["next_delay_ms"] = json!(d);
+        }
+        let _ = tx.try_send(Ok(sse_json("feedback", payload)));
+    }
+    true
+}
+
 async fn post_voice_control(
     State(state): State<Arc<AppState>>,
     Json(frame): Json<ControlFrame>,
@@ -998,6 +1071,24 @@ async fn post_voice_event(
         }
     }
 
+    match event.as_str() {
+        "wake" | "listening" => {
+            let fb_gen = state.voice_feedback.begin_generation();
+            let cue = state
+                .voice_feedback
+                .config()
+                .await
+                .cue_sound_enabled
+                .then(|| "listening".to_string());
+            emit_voice_feedback(&state, None, fb_gen, 0, "listening", 0, 0, None, cue, None).await;
+        }
+        "done" | "error" | "cancel" | "barge_in" => {
+            let fb_gen = state.voice_feedback.begin_generation();
+            emit_voice_feedback(&state, None, fb_gen, 0, "cleared", 0, 0, None, None, None).await;
+        }
+        _ => {}
+    }
+
     let _ = state.ws_tx.send(WsMessage::VoiceEvent {
         event,
         ts: unix_now_f64(),
@@ -1064,15 +1155,33 @@ impl StreamingClauseSplitter {
     }
 }
 
+struct CancelOnDrop(tokio::sync::watch::Sender<bool>);
+
+impl CancelOnDrop {
+    fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
 struct VoiceTurnGuard {
     state: Arc<AppState>,
     ducked_by_turn: bool,
     completed: bool,
     abort_handle: Option<tokio::task::AbortHandle>,
+    feedback_cancel: Option<CancelOnDrop>,
 }
 
 impl Drop for VoiceTurnGuard {
     fn drop(&mut self) {
+        if let Some(cancel) = self.feedback_cancel.take() {
+            cancel.cancel();
+        }
         if self.completed {
             return;
         }
@@ -1172,8 +1281,123 @@ async fn post_voice_turn(
     let task_state = Arc::clone(&state);
     let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task_done_flag = Arc::clone(&done_flag);
+    let (feedback_cancel_tx, mut feedback_cancel_rx) = tokio::sync::watch::channel(false);
+    let guard_feedback_cancel = CancelOnDrop(feedback_cancel_tx.clone());
+    let task_feedback_cancel = CancelOnDrop(feedback_cancel_tx);
+    let turn_started = std::time::Instant::now();
+    let fb_gen = state.voice_feedback.begin_generation();
+    let fb_cfg = state.voice_feedback.config().await;
+
+    if fb_cfg.enabled {
+        let initial_cue = fb_cfg.cue_sound_enabled.then(|| "thinking".to_string());
+        let initial_next_delay_ms = (fb_cfg.max_reminders > 0)
+            .then(|| fb_cfg.delay_for_attempt(0).as_millis() as u64);
+        emit_voice_feedback(
+            &state,
+            Some(&tx),
+            fb_gen,
+            turn_id,
+            "thinking",
+            0,
+            0,
+            None,
+            initial_cue,
+            initial_next_delay_ms,
+        )
+        .await;
+
+        let fb_state = Arc::clone(&state);
+        let fb_tx = tx.clone();
+        let fb_user_text = text.clone();
+        tokio::spawn(async move {
+            for idx in 0..fb_cfg.max_reminders {
+                let wait = fb_cfg.delay_for_attempt(idx);
+                tokio::select! {
+                    changed = feedback_cancel_rx.changed() => {
+                        if changed.is_err() || *feedback_cancel_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(wait) => {
+                        if *feedback_cancel_rx.borrow() {
+                            break;
+                        }
+                        let attempt = idx + 1;
+                        let elapsed_ms = turn_started.elapsed().as_millis() as u64;
+                        let phrase = tokio::select! {
+                            biased;
+                            _ = async {
+                                loop {
+                                    if feedback_cancel_rx.changed().await.is_err()
+                                        || *feedback_cancel_rx.borrow()
+                                    {
+                                        break;
+                                    }
+                                }
+                            } => break,
+                            phrase = fb_state
+                                .voice_feedback
+                                .generate_phrase(&fb_user_text, "waiting", attempt, elapsed_ms) => phrase,
+                        };
+                        if *feedback_cancel_rx.borrow() {
+                            break;
+                        }
+                        let next_delay_ms = (attempt < fb_cfg.max_reminders)
+                            .then(|| fb_cfg.delay_for_attempt(attempt).as_millis() as u64);
+                        let cue = fb_cfg.cue_sound_enabled.then(|| "waiting".to_string());
+                        if !emit_voice_feedback(
+                            &fb_state,
+                            Some(&fb_tx),
+                            fb_gen,
+                            turn_id,
+                            "waiting",
+                            elapsed_ms,
+                            attempt,
+                            Some(phrase),
+                            cue,
+                            next_delay_ms,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            if !*feedback_cancel_rx.borrow() {
+                loop {
+                    if feedback_cancel_rx.changed().await.is_err() || *feedback_cancel_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            let elapsed_ms = turn_started.elapsed().as_millis() as u64;
+            emit_voice_feedback(
+                &fb_state,
+                None,
+                fb_gen,
+                turn_id,
+                "cleared",
+                elapsed_ms,
+                0,
+                None,
+                None,
+                None,
+            )
+            .await;
+        });
+    }
 
     let handle = tokio::spawn(async move {
+        let feedback_cancel = task_feedback_cancel;
+        let mut feedback_cancelled = false;
+        let mut cancel_feedback = || {
+            if !feedback_cancelled {
+                feedback_cancelled = true;
+                feedback_cancel.cancel();
+            }
+        };
+
         let turn_future = async {
             let mut rx_ev = task_state
                 .harness
@@ -1203,11 +1427,15 @@ async fn post_voice_turn(
                                     .await
                                     .is_err()
                                 {
+                                    cancel_feedback();
                                     return Err("client disconnected".into());
                                 }
                             }
                         }
                         if let Some(clean_delta) = clean_opt {
+                            if !clean_delta.is_empty() {
+                                cancel_feedback();
+                            }
                             reply.push_str(&clean_delta);
                             let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
                                 turn_id,
@@ -1218,6 +1446,7 @@ async fn post_voice_turn(
                                 .await
                                 .is_err()
                             {
+                                cancel_feedback();
                                 return Err("client disconnected".into());
                             }
                             for (idx, clause) in splitter.push(&clean_delta) {
@@ -1229,6 +1458,7 @@ async fn post_voice_turn(
                                     .await
                                     .is_err()
                                 {
+                                    cancel_feedback();
                                     return Err("client disconnected".into());
                                 }
                             }
@@ -1244,6 +1474,7 @@ async fn post_voice_turn(
                             .await;
                     }
                     HarnessEvent::Done => {
+                        cancel_feedback();
                         if let Some(pending) = stripper.finish() {
                             reply.push_str(&pending);
                             let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
@@ -1273,6 +1504,7 @@ async fn post_voice_turn(
                         break;
                     }
                     HarnessEvent::Error(msg) => {
+                        cancel_feedback();
                         err_msg = Some(msg);
                         break;
                     }
@@ -1288,8 +1520,12 @@ async fn post_voice_turn(
 
         let result = match tokio::time::timeout(Duration::from_secs(90), turn_future).await {
             Ok(res) => res,
-            Err(_) => Err("harness turn timed out after 90s".into()),
+            Err(_) => {
+                cancel_feedback();
+                Err("harness turn timed out after 90s".into())
+            }
         };
+        cancel_feedback();
 
         if ducked_by_turn {
             task_state.unduck_media().await;
@@ -1315,6 +1551,9 @@ async fn post_voice_turn(
                 let saved_id = if clean_reply.trim().is_empty() {
                     0
                 } else {
+                    task_state
+                        .hs_services
+                        .spawn_retain_hygiene(Some(text.clone()), clean_reply.clone());
                     task_state
                         .push_turn("assistant", clean_reply.clone(), "harness")
                         .await
@@ -1363,6 +1602,7 @@ async fn post_voice_turn(
         ducked_by_turn,
         completed: false,
         abort_handle: Some(handle.abort_handle()),
+        feedback_cancel: Some(guard_feedback_cancel),
     };
 
     struct CompletionAwareStream {
@@ -4992,6 +5232,337 @@ mod tests {
             "speak_now"
         );
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn voice_feedback_settings_and_event_broadcasts() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let mut ws_rx = state.ws_tx.subscribe();
+        let app = build_router(Arc::clone(&state));
+
+        // 1. GET defaults
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/voice/feedback/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let initial = json_body(resp).await;
+        assert_eq!(initial["config"]["enabled"], true);
+        assert_eq!(initial["config"]["initial_delay_ms"], 2500);
+        assert_eq!(initial["config"]["local_llm_api_key_configured"], false);
+
+        // 2. POST patch clamps values and hides secret key
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/feedback/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "initial_delay_ms": 100,
+                            "backoff_multiplier": 99.0,
+                            "max_delay_ms": 100000,
+                            "max_reminders": 50,
+                            "local_llm_url": "http://127.0.0.1:11434/",
+                            "local_llm_api_key": "top-secret-key"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let updated = json_body(resp).await;
+        assert_eq!(updated["config"]["initial_delay_ms"], 500);
+        assert_eq!(updated["config"]["backoff_multiplier"], 5.0);
+        assert_eq!(updated["config"]["max_delay_ms"], 60000);
+        assert_eq!(updated["config"]["max_reminders"], 12);
+        assert_eq!(
+            updated["config"]["local_llm_url"],
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(updated["config"]["local_llm_api_key_configured"], true);
+        assert!(
+            !updated.to_string().contains("top-secret-key"),
+            "secret must never leak in HTTP response"
+        );
+
+        // 3. wake emits listening, cancel emits cleared
+        let (st, _) = post_json(&app, "/api/voice/event", json!({ "event": "wake" })).await;
+        assert_eq!(st, StatusCode::OK);
+        let mut saw_listening = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if let WsMessage::VoiceFeedback { stage, cue, .. } = msg {
+                if stage == "listening" {
+                    saw_listening = true;
+                    assert_eq!(cue.as_deref(), Some("listening"));
+                }
+            }
+        }
+        assert!(saw_listening, "expected VoiceFeedback listening on wake");
+
+        let (st, _) = post_json(&app, "/api/voice/event", json!({ "event": "cancel" })).await;
+        assert_eq!(st, StatusCode::OK);
+        let mut saw_cleared = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if let WsMessage::VoiceFeedback { stage, .. } = msg {
+                if stage == "cleared" {
+                    saw_cleared = true;
+                }
+            }
+        }
+        assert!(saw_cleared, "expected VoiceFeedback cleared on cancel");
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn voice_turn_emits_feedback_and_triggers_retain_hygiene() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let mock_app = Router::new().route(
+            "/v1/systemone",
+            post(move |Json(body): Json<Value>| {
+                let calls = Arc::clone(&calls_srv);
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let questions = body["questions"].as_object().unwrap();
+                    let mut answers = serde_json::Map::new();
+                    if questions.contains_key("worth_remembering") {
+                        answers.insert(
+                            "worth_remembering".into(),
+                            json!({ "type": "noul", "noul": 0.91 }),
+                        );
+                    }
+                    if questions.contains_key("bank_scope") {
+                        answers.insert(
+                            "bank_scope".into(),
+                            json!({ "type": "choice", "choice": "personal", "confidence": 0.88 }),
+                        );
+                    }
+                    Json(json!({
+                        "model": "hs-decide-1-flash",
+                        "answers": answers
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.ui_state_path = None;
+        state_mut.hs_services = Arc::new(crate::hs_services::HsServicesClient::new(
+            crate::hs_services::HsConfig {
+                decide_url: Some(format!("http://{addr}")),
+                decide_timeout_ms: 1000,
+                ..crate::hs_services::HsConfig::default()
+            },
+        ));
+        let app = build_router(Arc::clone(&state));
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "text": "hello assistant",
+                            "source": "voice"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(
+            sse_text.contains("event: feedback") && sse_text.contains("\"stage\":\"thinking\""),
+            "expected SSE feedback thinking event, got: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"handled_locally\":false"),
+            "handled_locally must stay false, got: {sse_text}"
+        );
+
+        let mut saw_thinking = false;
+        let mut saw_cleared = false;
+        for _ in 0..20 {
+            while let Ok(msg) = ws_rx.try_recv() {
+                if let WsMessage::VoiceFeedback { stage, .. } = msg {
+                    if stage == "thinking" {
+                        saw_thinking = true;
+                    } else if stage == "cleared" {
+                        saw_cleared = true;
+                    }
+                }
+            }
+            if saw_thinking && saw_cleared {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_thinking, "expected WS VoiceFeedback thinking");
+        assert!(saw_cleared, "expected WS VoiceFeedback cleared");
+
+        let mut hygiene_seen = false;
+        for _ in 0..50 {
+            let status = state.hs_services.status().await;
+            if status.last_retain_hygiene.is_some() {
+                hygiene_seen = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            hygiene_seen,
+            "expected post_voice_turn to trigger last_retain_hygiene"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    struct DelayedDeltaHarness {
+        first_delay: Duration,
+        tail_delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl deck_harness::AgentHarness for DelayedDeltaHarness {
+        async fn send_turn(
+            &self,
+            _prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, deck_harness::HarnessError> {
+            let (tx, rx) = mpsc::channel(8);
+            let first_delay = self.first_delay;
+            let tail_delay = self.tail_delay;
+            tokio::spawn(async move {
+                tokio::time::sleep(first_delay).await;
+                let _ = tx.send(HarnessEvent::Delta("Ready now.".into())).await;
+                tokio::time::sleep(tail_delay).await;
+                let _ = tx.send(HarnessEvent::Done).await;
+            });
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_turn_emits_waiting_and_cancels_on_first_delta() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = Box::new(DelayedDeltaHarness {
+            first_delay: Duration::from_millis(650),
+            tail_delay: Duration::from_millis(650),
+        });
+        let mut state = AppState::new(&cfg, harness, false);
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.ui_state_path = None;
+        state_mut.voice_feedback = Arc::new(crate::voice_feedback::VoiceFeedbackRuntime::new(
+            crate::voice_feedback::VoiceFeedbackConfig {
+                enabled: true,
+                initial_delay_ms: 500,
+                backoff_multiplier: 1.0,
+                max_delay_ms: 500,
+                max_reminders: 3,
+                cue_sound_enabled: true,
+                use_local_llm: false,
+                ..crate::voice_feedback::VoiceFeedbackConfig::default()
+            },
+        ));
+        let app = build_router(Arc::clone(&state));
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "text": "check the slow task",
+                            "source": "voice"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8(body_bytes.to_vec()).unwrap();
+
+        let sse_waiting_count = sse_text.matches("\"stage\":\"waiting\"").count();
+        assert_eq!(
+            sse_waiting_count, 1,
+            "expected exactly 1 SSE waiting feedback event before first delta cancelled reminders, got: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("event: feedback") && sse_text.contains("\"stage\":\"thinking\""),
+            "expected SSE feedback thinking event, got: {sse_text}"
+        );
+
+        let mut ws_waiting_count = 0usize;
+        let mut ws_saw_cleared = false;
+        for _ in 0..20 {
+            while let Ok(msg) = ws_rx.try_recv() {
+                if let WsMessage::VoiceFeedback { stage, .. } = msg {
+                    if stage == "waiting" {
+                        ws_waiting_count += 1;
+                    } else if stage == "cleared" {
+                        ws_saw_cleared = true;
+                    }
+                }
+            }
+            if ws_waiting_count >= 1 && ws_saw_cleared {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            ws_waiting_count, 1,
+            "expected exactly 1 WS VoiceFeedback waiting event"
+        );
+        assert!(ws_saw_cleared, "expected WS VoiceFeedback cleared event");
+
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 }
