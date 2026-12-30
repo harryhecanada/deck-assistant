@@ -1329,6 +1329,9 @@ class TestAudioSettingsSuite(unittest.TestCase):
             def stop(self) -> None:
                 stopped.append(1)
 
+            def resume(self) -> None:
+                pass
+
         class _FakePlayThread:
             def __init__(self) -> None:
                 self._left = 10
@@ -1556,6 +1559,691 @@ class TestAudioSettingsSuite(unittest.TestCase):
         self.assertEqual(
             events_log,
             [("speech_end", {"source": "vad"}), ("finish", {"source": "follow_up_empty"})],
+        )
+
+
+class TestContinuousVoiceEdgeGlue(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_audio = sw.get_live_audio_settings()
+
+    def tearDown(self) -> None:
+        sw.apply_audio_settings(self._orig_audio)
+
+    def test_config_knobs_and_no_reply_helpers(self) -> None:
+        self.assertEqual(sw.BARGE_IN_SUSPECT_CHUNKS, 3)
+        self.assertAlmostEqual(sw.BARGE_IN_CONFIRM_WINDOW_SECS, 0.40, places=6)
+        self.assertEqual(sw.NO_REPLY_TOKEN, "[NO_REPLY]")
+
+        for positive in (
+            "[NO_REPLY]",
+            "  [no_reply]. ",
+            "[No_Reply] ... [no_reply]!",
+            "。[NO_REPLY]。",
+            "[[NO_REPLY]]",
+        ):
+            with self.subTest(positive=positive):
+                self.assertTrue(sw.is_no_reply(positive))
+
+        for negative in (
+            None,
+            "",
+            "   ",
+            "...",
+            "no reply",
+            "[NO_REPLY",
+            "[NO_REPLY] Sure thing.",
+            "[NO_REPLY] 42",
+            "[NO_REPLY] 你好",
+        ):
+            with self.subTest(negative=negative):
+                self.assertFalse(sw.is_no_reply(negative))
+
+        self.assertEqual(sw.strip_no_reply_token("  [NO_REPLY]  Hello!  "), "Hello!")
+        self.assertEqual(
+            sw.strip_no_reply_token("[no_reply][NO_REPLY] 你好世界 [No_Reply] "),
+            "你好世界",
+        )
+        self.assertEqual(sw.strip_no_reply_token("[NO_REPLY]"), "")
+        self.assertEqual(sw.strip_no_reply_token("keep [NO_REPLY] inside"), "keep [NO_REPLY] inside")
+        self.assertEqual(sw.strip_no_reply_token("  plain text  "), "plain text")
+
+    def test_daemon_event_poster_post_and_post_control(self) -> None:
+        seen: list[tuple[str, dict[str, object]]] = []
+
+        class _FakeResp:
+            def read(self) -> bytes:
+                return b'{"ok": true}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            seen.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+            return _FakeResp()
+
+        with mock.patch.object(sw.urllib.request, "urlopen", side_effect=fake_urlopen):
+            poster = sw.DaemonEventPoster("http://127.0.0.1:18999/")
+            poster.post("barge_in", interrupted_text="你好 [interrupted]", no_reply=None)
+            poster.post_control("barge_in_suspect", timestamp=123.5, rms=0.12345, turn_id="t1")
+            poster.post_control("window_timeout", timestamp=124.0, turn_id=None)
+            poster.close(timeout=2.0)
+
+        self.assertEqual(
+            seen,
+            [
+                (
+                    "http://127.0.0.1:18999/api/voice/event",
+                    {"event": "barge_in", "interrupted_text": "你好 [interrupted]"},
+                ),
+                (
+                    "http://127.0.0.1:18999/api/voice/control",
+                    {"kind": "barge_in_suspect", "timestamp": 123.5, "rms": 0.12345, "turn_id": "t1"},
+                ),
+                (
+                    "http://127.0.0.1:18999/api/voice/control",
+                    {"kind": "window_timeout", "timestamp": 124.0, "turn_id": None},
+                ),
+            ],
+        )
+
+    def test_streaming_speaker_cursor_and_sliced_pause_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            speak_dir = Path(tmp) / "speak"
+            speak_dir.mkdir()
+            fake_tts = types.SimpleNamespace(sample_rate=24000, num_speakers=1)
+            fake_events = types.SimpleNamespace(post=lambda *_a, **_kw: None)
+
+            first_slice_written = threading.Event()
+            all_slices: list[bytes] = []
+            popen_calls = 0
+
+            class _SlowStdin:
+                def __init__(self) -> None:
+                    self.closed = False
+
+                def write(self, data: bytes) -> int:
+                    all_slices.append(bytes(data))
+                    if len(all_slices) == 1:
+                        first_slice_written.set()
+                    return len(data)
+
+                def flush(self) -> None:
+                    pass
+
+                def close(self) -> None:
+                    self.closed = True
+
+            class _SlowProc:
+                def __init__(self) -> None:
+                    self.stdin = _SlowStdin()
+                    self.terminated = False
+
+                def poll(self):
+                    return 0 if (self.terminated or self.stdin.closed) else None
+
+                def wait(self, timeout=None) -> int:
+                    return 0
+
+                def terminate(self) -> None:
+                    self.terminated = True
+
+            procs: list[_SlowProc] = []
+
+            def fake_popen(_cmd, **_kw):
+                nonlocal popen_calls
+                popen_calls += 1
+                p = _SlowProc()
+                procs.append(p)
+                return p
+
+            pcm = bytes([1, 0]) * (480 * 4)  # 4 slices of 960 bytes @ 24 kHz
+
+            def fake_stream(_clean, _cancel_ev):
+                # Split across two streamed Qwen chunks for the same clause; second chunk
+                # must not duplicate clause text or double-count total_chars.
+                yield pcm[:1920], 24000, "qwen"
+                yield pcm[1920:], 24000, "qwen"
+
+            with (
+                mock.patch.object(sw, "SPEAK_DIR", speak_dir),
+                mock.patch.object(sw, "TTS_ENGINE", "qwen"),
+                mock.patch.object(sw.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(sw, "stream_qwen_pcm", side_effect=fake_stream),
+            ):
+                speaker = sw.StreamingSpeaker(fake_tts, (b"", 24000), fake_events)
+                self.assertEqual(speaker.interrupted_text(), "[interrupted]")
+                self.assertFalse(speaker.paused)
+                speaker.begin_turn_cursor("turn-1")
+                # Pause after first slice is written (check synchronously by wrapping write).
+                orig_write = _SlowStdin.write
+
+                def write_and_pause(self_stdin, data: bytes) -> int:
+                    n = orig_write(self_stdin, data)
+                    if len(all_slices) == 1:
+                        speaker.pause()
+                    return n
+
+                with mock.patch.object(_SlowStdin, "write", write_and_pause):
+                    cq = sw.queue.Queue()
+                    cq.put("你好世界")
+                    cq.put(None)
+                    th = speaker.start_stream(cq)
+                    self.assertTrue(first_slice_written.wait(timeout=2.0))
+                    sw.time.sleep(0.05)
+                    self.assertTrue(speaker.paused)
+                    self.assertEqual(len(all_slices), 1)
+                    self.assertFalse(procs[0].terminated)
+                    snap = speaker.cursor_snapshot(timestamp=42.0)
+                    self.assertEqual(
+                        snap,
+                        {
+                            "timestamp": 42.0,
+                            "turn_id": "turn-1",
+                            "played_chars": 2,
+                            "total_chars": 4,
+                            "text_prefix": "你好",
+                        },
+                    )
+                    self.assertEqual(speaker.interrupted_text(), "你好 [interrupted]")
+                    speaker.resume()
+                    th.join(timeout=5.0)
+
+            self.assertFalse(th.is_alive())
+            self.assertEqual(popen_calls, 1)
+            self.assertEqual([len(s) for s in all_slices], [960, 960, 960, 960])
+            self.assertEqual(b"".join(all_slices), pcm)
+            self.assertEqual(speaker.cursor_snapshot(timestamp=43.0)["text_prefix"], "你好世界")
+            self.assertEqual(speaker.cursor_snapshot(timestamp=43.0)["played_chars"], 4)
+            self.assertEqual(speaker.cursor_snapshot(timestamp=43.0)["total_chars"], 4)
+
+    def test_wait_with_barge_in_two_stage_confirm_and_wake(self) -> None:
+        sw.apply_audio_settings(
+            {"params": {"barge_in": {"enabled": True, "barge_in_rms": 0.10, "barge_in_chunks": 5}}}
+        )
+
+        class _SeqMic:
+            def __init__(self, frames: list[np.ndarray | None]) -> None:
+                self._frames = iter(frames)
+
+            def read(self) -> np.ndarray | None:
+                return next(self._frames, None)
+
+        class _AliveThread:
+            def __init__(self, alive: bool = True) -> None:
+                self._alive = alive
+
+            def is_alive(self) -> bool:
+                return self._alive
+
+        class _SpySpeaker:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def pause(self) -> None:
+                self.calls.append("pause")
+
+            def resume(self) -> None:
+                self.calls.append("resume")
+
+            def stop(self) -> None:
+                self.calls.append("stop")
+
+            def cursor_snapshot(self) -> dict[str, object]:
+                return {
+                    "timestamp": 99.0,
+                    "turn_id": "t7",
+                    "played_chars": 2,
+                    "total_chars": 6,
+                    "text_prefix": "你好",
+                }
+
+        class _SpyCancel:
+            def __init__(self) -> None:
+                self.cancelled = False
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        controls: list[tuple[str, dict[str, object]]] = []
+        fake_events = types.SimpleNamespace(
+            post_control=lambda kind, **kw: controls.append((kind, kw))
+        )
+        speaker = _SpySpeaker()
+        cancel = _SpyCancel()
+        loud = np.full(320, 0.25, dtype=np.float32)
+
+        import itertools
+        clock = itertools.count(1.0, 0.1)  # passes ACK_GUARD_SECS after 4 ticks
+        with mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock)):
+            res = sw.wait_with_barge_in(
+                _SeqMic([loud] * 12),
+                None,
+                None,
+                speaker,
+                _AliveThread(True),
+                cancel=cancel,
+                events=fake_events,
+                turn_id="t7",
+                suspect_chunks=2,
+                confirm_window_secs=0.40,
+            )
+
+        self.assertEqual(res, "barge_in")
+        self.assertTrue(cancel.cancelled)
+        self.assertEqual(speaker.calls, ["pause", "stop"])
+        self.assertEqual([k for k, _ in controls], ["barge_in_suspect", "playback_cursor", "cancel_generation"])
+        self.assertEqual(controls[0][1]["turn_id"], "t7")
+        self.assertAlmostEqual(float(controls[0][1]["rms"]), 0.25, places=4)
+        self.assertEqual(controls[1][1]["text_prefix"], "你好")
+        self.assertEqual(controls[2][1]["reason"], "barge_in")
+        self.assertEqual(controls[2][1]["turn_id"], "t7")
+
+        # Wake word confirms immediately and emits playback_cursor + cancel_generation.
+        controls.clear()
+        speaker2 = _SpySpeaker()
+        cancel2 = _SpyCancel()
+
+        class _FakeKws:
+            def __init__(self) -> None:
+                self._ready = False
+
+            def reset_stream(self, _s) -> None:
+                pass
+
+            def is_ready(self, _s) -> bool:
+                if self._ready:
+                    self._ready = False
+                    return True
+                return False
+
+            def decode_stream(self, _s) -> None:
+                pass
+
+            def get_result(self, _s) -> str:
+                return "花花"
+
+        class _FakeKstream:
+            def __init__(self, kws: _FakeKws) -> None:
+                self._kws = kws
+
+            def accept_waveform(self, _sr: int, _arr: np.ndarray) -> None:
+                self._kws._ready = True
+
+        fake_kws = _FakeKws()
+        quiet = np.zeros(320, dtype=np.float32)
+        clock2 = itertools.count(1.0, 0.2)
+        with mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock2)):
+            res2 = sw.wait_with_barge_in(
+                _SeqMic([quiet] * 5),
+                fake_kws,
+                _FakeKstream(fake_kws),
+                speaker2,
+                _AliveThread(True),
+                cancel=cancel2,
+                events=fake_events,
+                turn_id="t8",
+            )
+        self.assertEqual(res2, "barge_in")
+        self.assertTrue(cancel2.cancelled)
+        self.assertEqual(speaker2.calls, ["stop"])
+        self.assertEqual([k for k, _ in controls], ["playback_cursor", "cancel_generation"])
+
+        # barge_chunks == 1 emits suspect and confirms on the first loud chunk.
+        sw.apply_audio_settings(
+            {"params": {"barge_in": {"enabled": True, "barge_in_rms": 0.10, "barge_in_chunks": 1}}}
+        )
+        controls.clear()
+        speaker3 = _SpySpeaker()
+        cancel3 = _SpyCancel()
+        clock3 = itertools.count(1.0, 0.2)
+        with mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock3)):
+            res3 = sw.wait_with_barge_in(
+                _SeqMic([loud] * 5),
+                None,
+                None,
+                speaker3,
+                _AliveThread(True),
+                cancel=cancel3,
+                events=fake_events,
+                turn_id="t9",
+            )
+        self.assertEqual(res3, "barge_in")
+        self.assertEqual(speaker3.calls, ["pause", "stop"])
+        self.assertEqual([k for k, _ in controls], ["barge_in_suspect", "playback_cursor", "cancel_generation"])
+
+    def test_wait_with_barge_in_false_interruption_recovery_and_exit_resume(self) -> None:
+        sw.apply_audio_settings(
+            {"params": {"barge_in": {"enabled": True, "barge_in_rms": 0.10, "barge_in_chunks": 6}}}
+        )
+
+        class _SeqMic:
+            def __init__(self, frames: list[np.ndarray | None]) -> None:
+                self._frames = iter(frames)
+
+            def read(self) -> np.ndarray | None:
+                return next(self._frames, None)
+
+        class _FiniteThread:
+            def __init__(self, ticks: int) -> None:
+                self._left = ticks
+
+            def is_alive(self) -> bool:
+                self._left -= 1
+                return self._left >= 0
+
+        class _SpySpeaker:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def pause(self) -> None:
+                self.calls.append("pause")
+
+            def resume(self) -> None:
+                self.calls.append("resume")
+
+            def stop(self) -> None:
+                self.calls.append("stop")
+
+        loud = np.full(320, 0.25, dtype=np.float32)
+        quiet = np.zeros(320, dtype=np.float32)
+        frames = [quiet] * 4 + [loud] * 2 + [quiet] * 6
+        controls: list[tuple[str, dict[str, object]]] = []
+        fake_events = types.SimpleNamespace(
+            post_control=lambda kind, **kw: controls.append((kind, kw))
+        )
+        speaker = _SpySpeaker()
+
+        import itertools
+        clock = itertools.count(0.0, 0.1)
+        with mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock)):
+            res = sw.wait_with_barge_in(
+                _SeqMic(frames),
+                None,
+                None,
+                speaker,
+                _FiniteThread(len(frames)),
+                events=fake_events,
+                suspect_chunks=2,
+                confirm_window_secs=0.35,
+            )
+        self.assertIsNone(res)
+        # First resume is unconfirmed recovery; second resume is clean loop exit.
+        self.assertEqual(speaker.calls, ["pause", "resume", "resume"])
+        self.assertEqual([k for k, _ in controls], ["barge_in_suspect"])
+
+        # Mic death calls cancel, stop, and resume.
+        speaker_dead = _SpySpeaker()
+        cancelled: list[bool] = []
+        fake_cancel = types.SimpleNamespace(cancel=lambda: cancelled.append(True))
+        res_dead = sw.wait_with_barge_in(
+            _SeqMic([None]),
+            None,
+            None,
+            speaker_dead,
+            _FiniteThread(3),
+            cancel=fake_cancel,
+        )
+        self.assertIsNone(res_dead)
+        self.assertEqual(cancelled, [True])
+        self.assertEqual(speaker_dead.calls, ["stop", "resume"])
+
+    def test_stream_daemon_turn_strips_no_reply_and_skips_empty_clause(self) -> None:
+        def _run_with_sse(sse_lines: list[bytes]) -> tuple[list[str], str]:
+            class _FakeResp:
+                status = 200
+
+                def __iter__(self):
+                    return iter(sse_lines)
+
+                def read(self) -> bytes:
+                    return b""
+
+            class _FakeConn:
+                def __init__(self, *_a, **_kw) -> None:
+                    pass
+
+                def request(self, *_a, **_kw) -> None:
+                    pass
+
+                def getresponse(self) -> _FakeResp:
+                    return _FakeResp()
+
+                def close(self) -> None:
+                    pass
+
+            cq: sw.queue.Queue[str | None] = sw.queue.Queue()
+            with mock.patch.object(sw.http.client, "HTTPConnection", _FakeConn):
+                reply, _tok, err = sw.stream_daemon_turn("hi", cq, sw.TurnStreamCancel())
+            self.assertIsNone(err)
+            pushed: list[str] = []
+            while not cq.empty():
+                pushed.append(cq.get_nowait())
+            return pushed, reply
+
+        pushed_mixed, reply_mixed = _run_with_sse(
+            [
+                b"event: clause\n",
+                b'data: {"clause": "[NO_REPLY]"}\n',
+                b"\n",
+                b"event: clause\n",
+                b'data: {"clause": " [no_reply] \xe4\xbd\xa0\xe5\xa5\xbd "}\n',
+                b"\n",
+                b"event: done\n",
+                b'data: {"reply": "[NO_REPLY] \xe4\xbd\xa0\xe5\xa5\xbd"}\n',
+                b"\n",
+            ]
+        )
+        self.assertEqual(pushed_mixed, ["你好"])
+        self.assertEqual(reply_mixed, "[NO_REPLY] 你好")
+
+        pushed_only, reply_only = _run_with_sse(
+            [
+                b"event: done\n",
+                b'data: {"reply": "  [NO_REPLY]  "}\n',
+                b"\n",
+            ]
+        )
+        self.assertEqual(pushed_only, [])
+        self.assertEqual(reply_only, "[NO_REPLY]")
+
+    def test_run_turn_no_reply_and_barge_in_events(self) -> None:
+        events_log: list[tuple[str, dict[str, object]]] = []
+        fake_events = types.SimpleNamespace(
+            post=lambda ev, **kw: events_log.append((ev, kw)),
+            post_control=lambda *_a, **_kw: None,
+        )
+        cursor_calls: list[str] = []
+
+        class _FakeSpeaker:
+            ack_ev = sw.threading.Event()
+            first_audio_ts = 1.0
+            done_ts = 1.1
+
+            def begin_turn_cursor(self, turn_id: str = "") -> None:
+                cursor_calls.append(turn_id)
+
+            def start_stream(self, _cq):
+                th = threading.Thread(target=lambda: None)
+                th.start()
+                return th
+
+            def interrupted_text(self) -> str:
+                return "你好 [interrupted]"
+
+            def play_ack_async(self) -> None:
+                pass
+
+        class _NoopMic:
+            def read(self):
+                return None
+
+        # 1) Follow-up [NO_REPLY] suppresses TTS and returns 'no_reply'.
+        with (
+            mock.patch.object(
+                sw,
+                "capture_command",
+                return_value=(np.full(1600, 0.05, dtype=np.float32), 1.0),
+            ),
+            mock.patch.object(sw, "transcribe_utterance", return_value=("电视声音", "sensevoice")),
+            mock.patch.object(sw, "stream_daemon_turn", return_value=("[NO_REPLY].", 1.0, None)),
+            mock.patch.object(sw, "wait_with_barge_in", return_value=None),
+        ):
+            res = sw.run_turn(
+                _NoopMic(),
+                None,
+                None,
+                None,
+                _FakeSpeaker(),
+                fake_events,
+                "follow_up",
+                is_follow_up=True,
+            )
+        self.assertEqual(res, "no_reply")
+        self.assertEqual(cursor_calls, [""])
+        self.assertEqual(
+            events_log,
+            [
+                ("speech_end", {"source": "vad"}),
+                ("finish", {"source": "no_reply", "no_reply": True}),
+            ],
+        )
+
+        # 2) Barge-in posts interrupted_text on event.
+        events_log.clear()
+        with (
+            mock.patch.object(
+                sw,
+                "capture_command",
+                return_value=(np.full(1600, 0.05, dtype=np.float32), 1.0),
+            ),
+            mock.patch.object(sw, "transcribe_utterance", return_value=("讲个故事", "sensevoice")),
+            mock.patch.object(sw, "stream_daemon_turn", return_value=("你好世界", 1.0, None)),
+            mock.patch.object(sw, "wait_with_barge_in", return_value="barge_in"),
+        ):
+            res_bi = sw.run_turn(
+                _NoopMic(),
+                None,
+                None,
+                None,
+                _FakeSpeaker(),
+                fake_events,
+                "tap/api",
+            )
+        self.assertEqual(res_bi, "barge_in")
+        self.assertEqual(
+            events_log[-1],
+            ("barge_in", {"source": "barge_in", "interrupted_text": "你好 [interrupted]"}),
+        )
+
+    def test_main_no_reply_keeps_follow_up_window_and_silence_posts_window_timeout(self) -> None:
+        sw.apply_audio_settings({"settings": {"follow_up_window_secs": 12}})
+        controls: list[tuple[str, dict[str, object]]] = []
+        turn_calls: list[dict[str, object]] = []
+        outcomes = iter(["ok", "no_reply", "silence"])
+
+        class _FakePoster:
+            def __init__(self, _base_url: str) -> None:
+                pass
+
+            def post(self, *_a, **_kw) -> None:
+                pass
+
+            def post_control(self, kind: str, **kw) -> None:
+                controls.append((kind, kw))
+
+            def close(self, timeout: float = 1.0) -> None:
+                pass
+
+        class _FakeWsWatcher:
+            def __init__(self, _url: str, on_listen, on_audio_settings=None) -> None:
+                on_listen()
+
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+            def set_in_turn(self, _active: bool) -> None:
+                pass
+
+        class _FakeMic:
+            def __init__(self) -> None:
+                self._count = 0
+
+            def open(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def read(self) -> np.ndarray | None:
+                self._count += 1
+                if self._count == 1:
+                    return np.zeros(320, dtype=np.float32)
+                return None
+
+        class _FakeSpeaker:
+            def __init__(self, *_a) -> None:
+                self.speaking_ev = threading.Event()
+                self.ack_ev = threading.Event()
+
+            def stop(self) -> None:
+                pass
+
+        def fake_run_turn(*_a, onset_timeout_secs=None, is_follow_up=False, **_kw):
+            turn_calls.append(
+                {"onset_timeout_secs": onset_timeout_secs, "is_follow_up": is_follow_up}
+            )
+            return next(outcomes)
+
+        mono_vals = iter([100.0, 103.5, 104.0, 105.0, 106.0])
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            speak_dir = Path(tmp) / "speak"
+            with (
+                mock.patch.object(sw, "STATE_DIR", state_dir),
+                mock.patch.object(sw, "SPEAK_DIR", speak_dir),
+                mock.patch.object(sw, "WAKE_ENGINE", "sherpa"),
+                mock.patch.object(sw, "sherpa_onnx", types.SimpleNamespace()),
+                mock.patch.object(sw, "DaemonEventPoster", _FakePoster),
+                mock.patch.object(sw, "ExternalStateWsWatcher", _FakeWsWatcher),
+                mock.patch.object(
+                    sw,
+                    "build_kws",
+                    return_value=types.SimpleNamespace(
+                        create_stream=lambda: types.SimpleNamespace(
+                            accept_waveform=lambda _sr, _samples: None
+                        ),
+                        is_ready=lambda _s: False,
+                        reset_stream=lambda _s: None,
+                    ),
+                ),
+                mock.patch.object(sw, "build_asr", return_value=object()),
+                mock.patch.object(sw, "build_tts", return_value=object()),
+                mock.patch.object(sw, "load_ack_pcm", return_value=(b"", 24000)),
+                mock.patch.object(sw, "StreamingSpeaker", _FakeSpeaker),
+                mock.patch.object(sw, "Mic", _FakeMic),
+                mock.patch.object(sw, "run_turn", side_effect=fake_run_turn),
+                mock.patch.object(sw.signal, "signal"),
+                mock.patch.object(sw.time, "sleep", side_effect=KeyboardInterrupt),
+                mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(mono_vals)),
+                mock.patch.object(sw.time, "time", return_value=500.0),
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    sw.main()
+
+        self.assertEqual(len(turn_calls), 3)
+        self.assertEqual(turn_calls[0], {"onset_timeout_secs": None, "is_follow_up": False})
+        self.assertEqual(turn_calls[1], {"onset_timeout_secs": 12.0, "is_follow_up": True})
+        self.assertTrue(turn_calls[2]["is_follow_up"])
+        self.assertAlmostEqual(float(turn_calls[2]["onset_timeout_secs"]), 8.5, places=6)
+        self.assertEqual(
+            controls,
+            [("window_timeout", {"timestamp": 500.0, "turn_id": None})],
         )
 
 

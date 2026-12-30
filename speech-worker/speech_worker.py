@@ -140,6 +140,9 @@ ACK_GUARD_SECS = 0.35
 SPEECH_RMS_THRESHOLD = 0.005
 BARGE_IN_RMS = float(os.environ.get("DECK_BARGE_IN_RMS", "0.09"))
 BARGE_IN_CHUNKS = int(os.environ.get("DECK_BARGE_IN_CHUNKS", "12"))  # 240 ms sustained speech
+BARGE_IN_SUSPECT_CHUNKS = int(os.environ.get("DECK_BARGE_IN_SUSPECT_CHUNKS", "3"))  # ~60 ms @ 20 ms chunks
+BARGE_IN_CONFIRM_WINDOW_SECS = float(os.environ.get("DECK_BARGE_IN_CONFIRM_WINDOW_SECS", "0.40"))
+NO_REPLY_TOKEN = "[NO_REPLY]"
 ONSET_TIMEOUT_SECS = 6.5
 SILENCE_HANGOVER_SECS = float(os.environ.get("DECK_VAD_HANGOVER_SECS", "0.65"))
 MAX_UTTERANCE_SECS = float(os.environ.get("DECK_VAD_MAX_UTTERANCE_SECS", "28.0"))
@@ -178,6 +181,45 @@ def _finite_number(value: Any) -> float | None:
         return None
     num = float(value)
     return num if math.isfinite(num) else None
+
+
+def is_no_reply(text: str | None) -> bool:
+    """Return True when text has [NO_REPLY] (case-insensitive) plus only whitespace/punctuation."""
+    if not text:
+        return False
+    rest = text.strip()
+    if not rest:
+        return False
+    token_len = len(NO_REPLY_TOKEN)
+    token_lower = NO_REPLY_TOKEN.lower()
+    found = False
+    i = 0
+    n = len(rest)
+    while i < n:
+        if rest[i : i + token_len].lower() == token_lower:
+            found = True
+            i += token_len
+            continue
+        if rest[i].isalnum():
+            return False
+        i += 1
+    return found
+
+
+def strip_no_reply_token(text: str) -> str:
+    """Strip leading/trailing whitespace and [NO_REPLY] tokens (case-insensitive)."""
+    token_len = len(NO_REPLY_TOKEN)
+    token_lower = NO_REPLY_TOKEN.lower()
+    s = text.strip()
+    while s:
+        if s[:token_len].lower() == token_lower:
+            s = s[token_len:].lstrip()
+            continue
+        if len(s) >= token_len and s[-token_len:].lower() == token_lower:
+            s = s[:-token_len].rstrip()
+            continue
+        break
+    return s
 
 
 def vad_params_from_sensitivity(pct: float) -> dict[str, float | int]:
@@ -1242,20 +1284,29 @@ def build_qwen_register_payload(name: str, voice_dir: Path) -> dict[str, str]:
 
 # ---------------------------------------------------------------- daemon IPC
 class DaemonEventPoster:
-    """Non-blocking FIFO poster for POST /api/voice/event on deck-assistantd."""
+    """Non-blocking FIFO poster for /api/voice/event and /api/voice/control on deck-assistantd."""
 
     def __init__(self, base_url: str = API_BASE) -> None:
-        self._url = f"{base_url.rstrip('/')}/api/voice/event"
-        self._q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
+        base = base_url.rstrip("/")
+        self._url = f"{base}/api/voice/event"
+        self._control_url = f"{base}/api/voice/control"
+        self._q: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=128)
         self._thread = threading.Thread(target=self._loop, name="daemon-events", daemon=True)
         self._thread.start()
 
+    def _enqueue(self, url: str, payload: dict[str, Any], label: str) -> None:
+        try:
+            self._q.put_nowait((url, payload))
+        except queue.Full:
+            log.warning("[ipc] event queue full; dropping %s", label)
+
     def post(self, event: str, **fields: Any) -> None:
         payload = {"event": event, **{k: v for k, v in fields.items() if v is not None}}
-        try:
-            self._q.put_nowait(payload)
-        except queue.Full:
-            log.warning("[ipc] event queue full; dropping %s", event)
+        self._enqueue(self._url, payload, event)
+
+    def post_control(self, kind: str, **payload: Any) -> None:
+        frame = {"kind": kind, **payload}
+        self._enqueue(self._control_url, frame, f"control:{kind}")
 
     def close(self, timeout: float = 1.0) -> None:
         try:
@@ -1269,10 +1320,11 @@ class DaemonEventPoster:
             item = self._q.get()
             if item is None:
                 return
+            url, payload = item
             try:
-                body = json.dumps(item, ensure_ascii=False).encode("utf-8")
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 req = urllib.request.Request(
-                    self._url,
+                    url,
                     data=body,
                     headers={"Content-Type": "application/json"},
                     method="POST",
@@ -1280,7 +1332,8 @@ class DaemonEventPoster:
                 with urllib.request.urlopen(req, timeout=1.0) as resp:
                     resp.read()
             except Exception as exc:
-                log.debug("[ipc] event %s post failed: %s", item.get("event"), exc)
+                label = payload.get("event") or payload.get("kind")
+                log.debug("[ipc] %s post failed: %s", label, exc)
 
 
 def should_trigger_external_listen(prev_state: str | None, new_state: str) -> bool:
@@ -1638,7 +1691,9 @@ def stream_daemon_turn(
                     if first_tok_ts is None:
                         first_tok_ts = time.monotonic()
                     clauses_seen.append(clause)
-                    clause_q.put(clause)
+                    tts_clause = strip_no_reply_token(clause)
+                    if tts_clause:
+                        clause_q.put(tts_clause)
             elif ev == "error":
                 return "", first_tok_ts, str(payload.get("error") or "daemon turn error")
             elif ev == "done":
@@ -1646,7 +1701,9 @@ def stream_daemon_turn(
                 if not reply:
                     reply = ("".join(deltas) or "".join(clauses_seen)).strip()
                 if not clauses_seen and reply:
-                    clause_q.put(reply)
+                    tts_reply = strip_no_reply_token(reply)
+                    if tts_reply:
+                        clause_q.put(tts_reply)
                 return reply, first_tok_ts, None
     except Exception as exc:
         if cancel.cancelled:
@@ -2097,7 +2154,65 @@ class StreamingSpeaker:
         self.first_audio_ts: float | None = None
         self.done_ts: float | None = None
         self._lock = threading.Lock()
+        self._paused_ev = threading.Event()
+        self._cursor_lock = threading.Lock()
+        self._cursor_turn_id: str = ""
+        self._cursor_segments: list[tuple[str, int]] = []
+        self._cursor_written_bytes: int = 0
         self._flag = SPEAK_DIR / f"sidecar-{os.getpid()}"
+
+    def begin_turn_cursor(self, turn_id: str = "") -> None:
+        with self._cursor_lock:
+            self._cursor_turn_id = turn_id
+            self._cursor_segments.clear()
+            self._cursor_written_bytes = 0
+
+    def pause(self) -> None:
+        self._paused_ev.set()
+
+    def resume(self) -> None:
+        self._paused_ev.clear()
+
+    @property
+    def paused(self) -> bool:
+        return self._paused_ev.is_set()
+
+    def cursor_snapshot(self, timestamp: float | None = None) -> dict[str, Any]:
+        ts = time.time() if timestamp is None else float(timestamp)
+        with self._cursor_lock:
+            turn_id = self._cursor_turn_id
+            segments = list(self._cursor_segments)
+            remaining = self._cursor_written_bytes
+        total_chars = sum(len(text) for text, _ in segments)
+        played_chars = 0
+        prefix_parts: list[str] = []
+        for text, seg_bytes in segments:
+            if remaining <= 0:
+                break
+            if seg_bytes <= 0:
+                continue
+            if remaining >= seg_bytes:
+                played_chars += len(text)
+                prefix_parts.append(text)
+                remaining -= seg_bytes
+            else:
+                nchars = (len(text) * remaining) // seg_bytes
+                played_chars += nchars
+                prefix_parts.append(text[:nchars])
+                break
+        return {
+            "timestamp": ts,
+            "turn_id": turn_id,
+            "played_chars": played_chars,
+            "total_chars": total_chars,
+            "text_prefix": "".join(prefix_parts),
+        }
+
+    def interrupted_text(self) -> str:
+        prefix = str(self.cursor_snapshot()["text_prefix"]).strip()
+        if not prefix:
+            return "[interrupted]"
+        return f"{prefix} [interrupted]"
 
     def _open_pacat(self, sr: int, cancel_ev: threading.Event | None = None) -> subprocess.Popen | None:
         ev = cancel_ev if cancel_ev is not None else self.stop_ev
@@ -2170,6 +2285,7 @@ class StreamingSpeaker:
         threading.Thread(target=_run, daemon=True).start()
 
     def stop(self) -> None:
+        self._paused_ev.clear()
         with self._lock:
             self.stop_ev.set()
             if self._cancel_ev is not None:
@@ -2183,6 +2299,7 @@ class StreamingSpeaker:
         self.speaking_ev.clear()
 
     def start_stream(self, clause_q: queue.Queue[str | None]) -> threading.Thread:
+        self._paused_ev.clear()
         with self._lock:
             if self._cancel_ev is not None:
                 self._cancel_ev.set()
@@ -2191,12 +2308,12 @@ class StreamingSpeaker:
             self.stop_ev.clear()
         self.first_audio_ts = None
         self.done_ts = None
-        audio_q: queue.Queue[tuple[bytes, int, str, float, str] | None] = queue.Queue(
+        audio_q: queue.Queue[tuple[bytes, int, str, str, float] | None] = queue.Queue(
             maxsize=8 if TTS_ENGINE == "qwen" else 2
         )
 
         def _put_audio(
-            item: tuple[bytes, int, str, float, str] | None,
+            item: tuple[bytes, int, str, str, float] | None,
             cancel_ev: threading.Event,
         ) -> bool:
             while not cancel_ev.is_set():
@@ -2229,8 +2346,9 @@ class StreamingSpeaker:
                                 if not pcm:
                                     continue
                                 synth_ms = (time.monotonic() - t0) * 1000.0 if not emitted else 0.0
+                                seg_text = clean if not emitted else ""
                                 emitted = True
-                                if not _put_audio((pcm, sr, clean, synth_ms, src), cancel_ev):
+                                if not _put_audio((pcm, sr, src, seg_text, synth_ms), cancel_ev):
                                     return
                         except Exception as exc:
                             if not cancel_ev.is_set():
@@ -2239,7 +2357,7 @@ class StreamingSpeaker:
                                     pcm, sr, src = self._synth_clause(clean)
                                     synth_ms = (time.monotonic() - t0) * 1000.0
                                     if not cancel_ev.is_set() and pcm:
-                                        if not _put_audio((pcm, sr, clean, synth_ms, src), cancel_ev):
+                                        if not _put_audio((pcm, sr, src, clean, synth_ms), cancel_ev):
                                             return
                                 else:
                                     log.warning("[tts] qwen stream interrupted: %s", exc)
@@ -2248,7 +2366,7 @@ class StreamingSpeaker:
                     synth_ms = (time.monotonic() - t0) * 1000.0
                     if cancel_ev.is_set() or not pcm:
                         continue
-                    if not _put_audio((pcm, sr, clean, synth_ms, src), cancel_ev):
+                    if not _put_audio((pcm, sr, src, clean, synth_ms), cancel_ev):
                         break
             finally:
                 _put_audio(None, cancel_ev)
@@ -2270,7 +2388,7 @@ class StreamingSpeaker:
                         continue
                     if item is None or cancel_ev.is_set():
                         break
-                    pcm, sr, clean, synth_ms, src = item
+                    pcm, sr, src, text, synth_ms = item
                     if p is None or p_sr != sr or p.poll() is not None:
                         self._close_pacat(p, drain=True, cancel_ev=cancel_ev)
                         p = self._open_pacat(sr, cancel_ev=cancel_ev)
@@ -2284,11 +2402,24 @@ class StreamingSpeaker:
                             src,
                             sr,
                             synth_ms,
-                            clean,
+                            text,
                         )
                     assert p.stdin is not None
-                    p.stdin.write(pcm)
-                    p.stdin.flush()
+                    slice_bytes = max(2, (sr // 50) * 2)
+                    with self._cursor_lock:
+                        self._cursor_segments.append((text, len(pcm)))
+                    for offset in range(0, len(pcm), slice_bytes):
+                        if cancel_ev.is_set():
+                            break
+                        while self._paused_ev.is_set() and not cancel_ev.is_set():
+                            time.sleep(0.015)
+                        if cancel_ev.is_set():
+                            break
+                        chunk = pcm[offset : offset + slice_bytes]
+                        p.stdin.write(chunk)
+                        p.stdin.flush()
+                        with self._cursor_lock:
+                            self._cursor_written_bytes += len(chunk)
                 self._close_pacat(p, drain=True, cancel_ev=cancel_ev)
                 p = None
             except Exception as exc:
@@ -2788,40 +2919,91 @@ def wait_with_barge_in(
     speaker: StreamingSpeaker,
     play_thread: threading.Thread,
     cancel: TurnStreamCancel | None = None,
+    *,
+    events: DaemonEventPoster | None = None,
+    turn_id: str | None = None,
+    suspect_chunks: int | None = None,
+    confirm_window_secs: float | None = None,
 ) -> str | None:
-    """Monitor mic while speaking. Returns 'barge_in' if user interrupts."""
+    """Monitor mic while speaking with two-stage adaptive barge-in. Returns 'barge_in' if confirmed."""
     t0 = time.monotonic()
     loud_streak = 0
+    suspect_since: float | None = None
+
+    def _confirm_barge_in() -> str:
+        if cancel is not None:
+            cancel.cancel()
+        if events is not None:
+            snap = speaker.cursor_snapshot()
+            events.post_control("playback_cursor", **snap)
+            events.post_control(
+                "cancel_generation",
+                timestamp=time.time(),
+                reason="barge_in",
+                turn_id=turn_id,
+            )
+        speaker.stop()
+        log.info("[barge-in] confirmed -> stopping TTS")
+        return "barge_in"
+
     while play_thread.is_alive():
         arr = mic.read()
         if arr is None:
             if cancel is not None:
                 cancel.cancel()
             speaker.stop()
+            speaker.resume()
             return None
-        if time.monotonic() - t0 < ACK_GUARD_SECS:
+        now = time.monotonic()
+        if now - t0 < ACK_GUARD_SECS:
             if kws is not None and kstream is not None:
                 kws.reset_stream(kstream)
             continue
         barge_cfg = get_live_audio_settings()["params"]["barge_in"]
         if not barge_cfg["enabled"]:
             loud_streak = 0
+            if suspect_since is not None:
+                speaker.resume()
+                suspect_since = None
             if kws is not None and kstream is not None:
                 kws.reset_stream(kstream)
             continue
         barge_rms = float(barge_cfg["barge_in_rms"])
         barge_chunks = max(1, int(barge_cfg["barge_in_chunks"]))
+        eff_suspect = max(
+            1,
+            min(
+                barge_chunks,
+                BARGE_IN_SUSPECT_CHUNKS if suspect_chunks is None else int(suspect_chunks),
+            ),
+        )
+        eff_confirm = (
+            BARGE_IN_CONFIRM_WINDOW_SECS
+            if confirm_window_secs is None
+            else float(confirm_window_secs)
+        )
         rms = float(np.sqrt(np.mean(arr * arr)))
         if rms >= barge_rms:
             loud_streak += 1
+            if loud_streak >= eff_suspect and suspect_since is None:
+                suspect_since = now
+                speaker.pause()
+                if events is not None:
+                    events.post_control(
+                        "barge_in_suspect",
+                        timestamp=time.time(),
+                        rms=round(rms, 5),
+                        turn_id=turn_id,
+                    )
+                log.info("[barge-in] suspect (rms=%.4f) -> pausing TTS", rms)
             if loud_streak >= barge_chunks:
-                log.info("[barge-in] user speech detected (rms=%.4f) -> stopping TTS", rms)
-                if cancel is not None:
-                    cancel.cancel()
-                speaker.stop()
-                return "barge_in"
+                return _confirm_barge_in()
         else:
             loud_streak = 0
+            if suspect_since is not None and (now - suspect_since) >= eff_confirm:
+                speaker.resume()
+                suspect_since = None
+                log.info("[barge-in] unconfirmed -> resuming TTS")
         if kws is not None and kstream is not None:
             kstream.accept_waveform(SAMPLE_RATE, arr)
             while kws.is_ready(kstream):
@@ -2830,10 +3012,8 @@ def wait_with_barge_in(
                 if kw:
                     kws.reset_stream(kstream)
                     log.info("[barge-in] wake word '%s' detected -> stopping TTS", kw)
-                    if cancel is not None:
-                        cancel.cancel()
-                    speaker.stop()
-                    return "barge_in"
+                    return _confirm_barge_in()
+    speaker.resume()
     return None
 
 
@@ -2849,7 +3029,7 @@ def run_turn(
     onset_timeout_secs: float | None = None,
     is_follow_up: bool = False,
 ) -> str:
-    """Run one voice turn. Returns 'ok', 'barge_in', 'silence', or 'mic_dead'."""
+    """Run one voice turn. Returns 'ok', 'barge_in', 'no_reply', 'silence', or 'mic_dead'."""
     t_wake = time.monotonic()
     log.info("[wake] ===== turn start (source=%s) =====", source)
     if not is_follow_up:
@@ -2895,16 +3075,19 @@ def run_turn(
             log.info("[follow-up] empty transcript -> returning to idle")
             events.post("finish", source="follow_up_empty")
             return "silence"
+        speaker.begin_turn_cursor()
         play_th = speaker.start_stream(clause_q)
         clause_q.put("没听清，请再说一次。")
         clause_q.put(None)
-        barge = wait_with_barge_in(mic, kws, kstream, speaker, play_th)
+        barge = wait_with_barge_in(mic, kws, kstream, speaker, play_th, events=events)
         if barge == "barge_in":
+            events.post("barge_in", source="barge_in", interrupted_text=speaker.interrupted_text())
             return "barge_in"
         events.post("finish", source="asr_empty")
         return "ok"
 
     cancel = TurnStreamCancel()
+    speaker.begin_turn_cursor()
     play_th = speaker.start_stream(clause_q)
     outcome: dict[str, Any] = {"reply": "", "first_tok_ts": None, "err": None}
 
@@ -2926,7 +3109,7 @@ def run_turn(
     sse_th = threading.Thread(target=_run_sse, name="daemon-sse", daemon=True)
     sse_th.start()
 
-    barge = wait_with_barge_in(mic, kws, kstream, speaker, play_th, cancel=cancel)
+    barge = wait_with_barge_in(mic, kws, kstream, speaker, play_th, cancel=cancel, events=events)
     sse_th.join(timeout=1.0 if barge == "barge_in" else 3.0)
 
     t_tts_first = speaker.first_audio_ts or time.monotonic()
@@ -2943,7 +3126,12 @@ def run_turn(
     )
 
     if barge == "barge_in":
+        events.post("barge_in", source="barge_in", interrupted_text=speaker.interrupted_text())
         return "barge_in"
+    if is_follow_up and is_no_reply(outcome["reply"]):
+        log.info("[active-window] [NO_REPLY] -> suppressing TTS")
+        events.post("finish", source="no_reply", no_reply=True)
+        return "no_reply"
     events.post("finish", source="voice")
     return "ok"
 
@@ -3202,6 +3390,7 @@ def main() -> int:
                         try:
                             is_follow_up = False
                             follow_up_timeout: float | None = None
+                            follow_up_deadline: float | None = None
                             while not stop_requested:
                                 res = run_turn(
                                     mic,
@@ -3218,6 +3407,7 @@ def main() -> int:
                                     src = "barge_in"
                                     is_follow_up = False
                                     follow_up_timeout = None
+                                    follow_up_deadline = None
                                     continue
                                 if res == "ok":
                                     follow_up_secs = int(
@@ -3231,7 +3421,29 @@ def main() -> int:
                                         src = "follow_up"
                                         is_follow_up = True
                                         follow_up_timeout = float(follow_up_secs)
+                                        follow_up_deadline = time.monotonic() + follow_up_timeout
                                         continue
+                                if res == "no_reply" and is_follow_up and not stop_requested:
+                                    remaining = (
+                                        (follow_up_deadline - time.monotonic())
+                                        if follow_up_deadline is not None
+                                        else 0.0
+                                    )
+                                    if remaining > 0.0:
+                                        follow_up_timeout = remaining
+                                        continue
+                                    events.post_control(
+                                        "window_timeout",
+                                        timestamp=time.time(),
+                                        turn_id=None,
+                                    )
+                                    break
+                                if res == "silence" and is_follow_up:
+                                    events.post_control(
+                                        "window_timeout",
+                                        timestamp=time.time(),
+                                        turn_id=None,
+                                    )
                                 break
                         finally:
                             external_listen_ev.clear()
