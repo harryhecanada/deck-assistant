@@ -50,6 +50,15 @@ Multiple people and agents deploy to the same Steam Deck (`ssh steamdeck`, user 
    curl -sf http://steamdeck.local:8930/api/snapshot | jq '{api_version, ha_connected, entities: (.entities|length), audio_rms_db, audio_level, watchdog_health}'
    ```
 
+## Why Agentic Harnesses (Hermes, OpenClaw) Over a Raw API Token
+
+`deck-assistant` supports calling an OpenAI-compatible API directly (`kind = "open_ai_compat"`), which is fine for quick smoke tests. For daily home use, running a stateful agentic harness such as **Hermes**, **OpenClaw**, or a similar `stdio_cli` agent is strongly preferred over handing the daemon a raw API token:
+
+- **Long-term memory of daily life and home state:** A raw chat-completions call is stateless, forgetting your preferences, household routines, device nicknames, and past requests every turn. Harnesses like Hermes and OpenClaw maintain persistent memory files and session history so the assistant actually learns your home over time.
+- **Tool use and multi-step orchestration:** A raw API token can only emit text. A harness can call tools, run local skills, check live Home Assistant state through `deck-assistantd`'s local HTTP API (`http://127.0.0.1:8930/api/...`), and manage follow-up actions across turns.
+- **Credential isolation:** Keeping the LLM API key inside the harness's own config (for example `~/.hermes/.env`) keeps provider credentials decoupled from the display daemon, and keeps Home Assistant's Long-Lived Access Token inside `deck-assistantd` rather than exposing it in LLM prompts.
+- **Swappable models and personas:** You can change models, system persona (`SOUL.md`), skills, and memory policy inside the harness without rebuilding or redeploying `deck-assistantd`.
+
 ## Sidecar Wake-Word Services (Custom Languages & Engines)
 
 `deck-assistant` intentionally allows external wake-word sidecar processes instead of requiring every KWS engine or language (e.g. Chinese `sherpa-onnx`, `openWakeWord`, Porcupine) to be compiled into the daemon.
