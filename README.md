@@ -1,58 +1,54 @@
 # deck-assistant
 
-Dedicated Home Assistant Mode for Steam Deck (CachyOS Deckify / SteamOS). Switches cleanly alongside Game Mode (`gamescope-session`) and Desktop Mode (`plasma`) via `plasmalogin` and `/usr/lib/steamos/steam-set-session`, listens on any generic Linux ALSA/PipeWire microphone, runs always-on mono 16 kHz wake-word detection with stream-health watchdogs, and routes voice turns to pluggable agentic harnesses.
+Pure-Rust backend daemon, voice/harness router, and CachyOS Deckify / SteamOS session switcher for a dedicated Steam Deck Home Assistant Mode (matching how Game Mode is launched and exited via `plasmalogin` and `/usr/lib/steamos/steam-set-session`).
 
-For Steam Deck dual-mic far-field beamforming and neural wake-word training, see the companion repository [`deck-mic-pipeline`](../deck-mic-pipeline), which exposes a cleaned 16 kHz mono virtual PipeWire/ALSA microphone (`deck-farfield-mic`) that `deck-assistant` consumes like any standard Linux mic.
+## Project Ecosystem (Strict Repo Boundaries)
 
-## Architecture Highlights
+This project is intentionally split into three independent repositories so multiple developers and AI agents can work in parallel without merge conflicts.
 
-- **Generic Linux Audio Input (`deck-audio-in`)**: Reads 16 kHz mono frames from any ALSA or PipeWire source (`device = "default"` or `"deck-farfield-mic"`) via feature-gated `cpal`, or raw 16 kHz `s16le` PCM over stdin (`PcmStdinReader`).
-- **Always-On Mono KWS + Watchdog (`deck-wake`)**: `MonoFeatures` (log-mel), `EnergyVad`, `WakeDetector` trait (`StubEnergyWakeDetector` + feature-gated `OnnxWakeDetector`), and `KwsWatchdog` to detect silent or stalled audio streams (inspired by `yes999zc/home-mate`).
-- **Edge Fast-Turn + Async Background Delegation (`deck-harness`, `deck-daemon`)**: Pluggable `AgentHarness` backends (`StdioCliHarness`, `OpenAiCompatHarness`, `HomeAssistantHarness`) with configurable fast-turn timeout and async background delegation, plus optional media-only ducking hooks (`duck_media_cmd` / `unduck_media_cmd`) so voice responses play cleanly over background media.
-- **SteamOS / Deckify Session Integration (`deck-session`, `packaging/steamos/`)**: Wayland session desktop file, launcher, systemd user units, and `SwitchPlan` execution.
+| Repository | Responsibility | Deploys To (Steam Deck) |
+| --- | --- | --- |
+| [`harryhecanada/deck-assistant`](https://github.com/harryhecanada/deck-assistant) (this repo) | Rust daemon (`deck-assistantd`), HTTP/WebSocket API v1, generic Linux audio input, wake word + watchdog, pluggable agentic harnesses, Home Assistant sync, timers, hardware controls, `plasmalogin` session units | `/usr/bin/deck-assistantd`, `/usr/bin/deck-assistant`, `/usr/lib/systemd/user/deck-assistant-*`, `/usr/share/wayland-sessions/deck-assistant-session.desktop` |
+| [`harryhecanada/deck-assistant-ui`](https://github.com/harryhecanada/deck-assistant-ui) | Standalone 7-inch `1280x800` Nest Hub Max touch/gamepad frontend (`HTML`/`CSS`/`JS`) | `~/.local/share/deck-assistant/ui/` (zero-downtime static deploy) |
+| [`harryhecanada/deck-mic-pipeline`](https://github.com/harryhecanada/deck-mic-pipeline) | Steam Deck stereo `acp5x` dual-mic capture, GCC-PHAT far-field beamforming, virtual PipeWire/ALSA mic (`deck-farfield-mic`), and PyTorch/ONNX training pipeline | `/usr/bin/deck-mic`, `deck-mic-pipeline.service` |
+
+**Boundary rule for agents.** Do not embed frontend HTML/CSS/JS inside this Rust binary, and do not add Steam Deck dual-mic DSP inside this repo. Communicate with frontends strictly through [docs/api-contract.md](docs/api-contract.md) (`api_version: 1`) and consume audio strictly through a generic Linux ALSA/PipeWire interface (`device = "deck-farfield-mic"` or `"default"`).
 
 ## Workspace Layout
 
-- `crates/deck-core` — Assistant state machine, TOML configuration, events, and NDJSON Unix-socket IPC protocol.
-- `crates/deck-audio-in` — Generic Linux ALSA/PipeWire mono audio input (`AlsaDeviceSpec`, `PcmStdinReader`, feature-gated `cpal` capture behind `live-audio`).
-- `crates/deck-wake` — Generic mono 16 kHz `WakeDetector` trait, `MonoFeatures` log-mel extractor, `EnergyVad`, `KwsWatchdog`, `StubEnergyWakeDetector`, and optional `OnnxWakeDetector` behind `onnx`.
-- `crates/deck-harness` — Async `AgentHarness` trait with `StdioCliHarness`, `OpenAiCompatHarness`, and `HomeAssistantHarness`.
-- `crates/deck-session` — CachyOS Deckify / SteamOS session detection and `SwitchPlan` execution.
-- `crates/deck-daemon` (`deck-assistantd`) — Background daemon serving Unix-socket IPC, media ducking hooks, and routing turns to the configured harness.
-- `crates/deck-cli` (`deck-assistant`) — CLI for mode switching, daemon status, generic audio input check, and harness testing.
-- `packaging/steamos/` — Wayland session desktop file, session launcher, systemd user units, and installer.
+- `crates/deck-core` owns `AssistantState`, `AppConfig`, `Timer`, `Alarm`, `DeviceState`, `SmartEntity`, `UiSnapshot` (`api_version: 1`), and Unix-socket IPC types.
+- `crates/deck-audio-in` owns generic Linux mono 16 kHz capture (`pw-record --raw` / `arecord`, optional `cpal` behind `live-audio`) and pure-Rust synthesized chimes (`pw-cat --playback --raw` / `aplay`).
+- `crates/deck-wake` owns `MonoFeatures`, `EnergyVad`, `KwsWatchdog`, `WakeDetector`, `StubEnergyWakeDetector`, and optional `OnnxWakeDetector` behind `onnx`.
+- `crates/deck-harness` owns the async `AgentHarness` trait with `StdioCliHarness` (Hermes, `agy`, or any CLI agent), `OpenAiCompatHarness`, and `HomeAssistantHarness`.
+- `crates/deck-session` owns CachyOS Deckify / SteamOS display-manager detection (`plasmalogin` / `sddm`) and `SwitchPlan` execution (`gamescope`, `plasma`, `assistant`).
+- `crates/deck-daemon` (`deck-assistantd`) serves the HTTP + WebSocket API on `:8930`, static UI files from `web.ui_dir` (auto-resolving `~/.local/share/deck-assistant/ui` then `/usr/share/deck-assistant/ui`), live Home Assistant REST sync, timers, hardware controls (`org.freedesktop.login1` `SetBrightness`, `wpctl`), `AutoScaleMeter`, and `/api/wake/{samples,record}`.
+- `crates/deck-cli` (`deck-assistant`) provides `switch`, `status`, `audio-check`, and `test-harness`.
+- `packaging/steamos/` contains the Wayland session desktop file, `start-deck-assistant-session`, systemd user units, and `install.sh`.
+- `docs/api-contract.md` documents the versioned HTTP and WebSocket v1 contract.
 
-## Pairing with `deck-mic-pipeline`
+## Agentic Workflow & Multi-Developer Guide
 
-Run [`deck-mic-pipeline`](../deck-mic-pipeline) to publish the beamformed virtual source (`deck-farfield-mic`), then point `deck-assistant` at it in `config/default.toml`:
+Multiple people and agents deploy to the same Steam Deck (`ssh steamdeck`, user `deck`, default shell `fish`). Follow these rules before editing or deploying.
 
-```toml
-[audio]
-device = "deck-farfield-mic"
-sample_rate = 16000
-channels = 1
-```
-
-Or pipe raw 16 kHz mono `s16le` PCM directly when testing without PipeWire loopback.
-
-## Build & Test
-
-```bash
-cargo check --workspace
-cargo test --workspace
-```
-
-Enable live ALSA/PipeWire capture (requires `alsa-lib` / `libasound2-dev`):
-
-```bash
-cargo build --workspace --features deck-audio-in/live-audio
-```
-
-Enable ONNX Runtime wake-word inference:
-
-```bash
-cargo build --workspace --features deck-wake/onnx
-```
+1. **Sync before editing.** Always run `git fetch origin && git pull --rebase origin main` before starting work. Prefer feature branches and PRs when another contributor is active.
+2. **Never commit secrets.** Live Home Assistant URLs and Long-Lived Access Tokens live only on the Steam Deck at `~/.config/deck-assistant/config.toml` (`chmod 600`). Never copy tokens into `config/default.toml` or logs.
+3. **Wrap remote Steam Deck shell scripts in `bash -s`.** The Steam Deck default shell is `fish`, so heredocs and POSIX loops over SSH must run via `ssh steamdeck 'bash -s' <<'REMOTE'`.
+4. **Verify before deploying or pushing.**
+   ```bash
+   cargo check --workspace
+   cargo test --workspace
+   cargo build --release
+   ```
+5. **Deploy backend to Steam Deck** (from an `x86_64` Linux host with glibc <= 2.43):
+   ```bash
+   scp target/release/deck-assistantd target/release/deck-assistant steamdeck:/tmp/
+   ssh steamdeck 'sudo install -Dm755 /tmp/deck-assistantd /usr/bin/deck-assistantd && sudo install -Dm755 /tmp/deck-assistant /usr/bin/deck-assistant && systemctl --user restart deck-assistant-voice.service'
+   ```
+6. **Verify live health after deploy:**
+   ```bash
+   curl -sf http://steamdeck.local:8930/api/health
+   curl -sf http://steamdeck.local:8930/api/snapshot | jq '{api_version, ha_connected, entities: (.entities|length), audio_rms_db, audio_level, watchdog_health}'
+   ```
 
 ## CLI Examples
 
