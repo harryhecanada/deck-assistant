@@ -5,6 +5,7 @@ This document defines the versioned API contract between `deck-assistantd` (back
 - **Current Contract Version:** `1`
 - **Default Bind:** `0.0.0.0:8930`
 - **CORS:** Permissive (`Access-Control-Allow-Origin: *`) so remote/local UI previews (e.g. `http://localhost:5173/?api=http://steamdeck.local:8930`) work without a proxy.
+- **Continuous Voice Extension:** See [continuous-voice-contract.md](./continuous-voice-contract.md) for the Rust-daemon / edge-worker split, `GET /api/voice/floor`, `POST /api/voice/control`, additive `POST /api/voice/event` fields, and `WsMessage::FloorState`.
 
 ---
 
