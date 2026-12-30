@@ -140,6 +140,8 @@ pub struct UiSnapshot {
     pub media_ducked: bool,
     #[serde(default)]
     pub training: TrainingStatus,
+    #[serde(default)]
+    pub followup_until_unix: Option<u64>,
 }
 
 #[cfg(test)]
@@ -188,6 +190,7 @@ mod tests {
             ha_url: None,
             media_ducked: false,
             training: TrainingStatus::default(),
+            followup_until_unix: None,
         };
         let raw = serde_json::to_string(&snap).unwrap();
         let parsed: UiSnapshot = serde_json::from_str(&raw).unwrap();

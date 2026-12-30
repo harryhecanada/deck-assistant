@@ -1,4 +1,5 @@
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,7 +15,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{broadcast, Mutex, Notify, RwLock};
 
 use crate::hardware;
 
@@ -56,6 +57,7 @@ pub struct HubState {
     pub ha_url: Option<String>,
     pub ha_token: Option<String>,
     pub media_ducked: bool,
+    pub followup_until_unix: Option<u64>,
     pub next_timer_id: u64,
     pub next_turn_id: u64,
 }
@@ -75,6 +77,8 @@ pub struct AppState {
     pub training_cfg: TrainingConfig,
     pub training_child: Mutex<Option<Child>>,
     pub tts_cfg: TtsConfig,
+    pub tts_gen: AtomicU64,
+    pub tts_cancel: Notify,
 }
 
 impl AppState {
@@ -114,6 +118,7 @@ impl AppState {
             ha_url,
             ha_token,
             media_ducked: false,
+            followup_until_unix: None,
             next_timer_id: 1,
             next_turn_id: 2,
         };
@@ -139,6 +144,8 @@ impl AppState {
             training_cfg: cfg.training.clone(),
             training_child: Mutex::new(None),
             tts_cfg: cfg.tts.clone(),
+            tts_gen: AtomicU64::new(0),
+            tts_cancel: Notify::new(),
         })
     }
 
@@ -296,6 +303,7 @@ impl AppState {
             ha_url: hub.ha_url.clone(),
             media_ducked: hub.media_ducked,
             training,
+            followup_until_unix: hub.followup_until_unix,
         }
     }
 
@@ -367,7 +375,12 @@ impl AppState {
         self.chimes.play(kind);
     }
 
-    pub async fn speak_text(&self, text: String) {
+    pub async fn stop_speaking(&self) {
+        self.tts_gen.fetch_add(1, Ordering::SeqCst);
+        self.tts_cancel.notify_waiters();
+    }
+
+    pub async fn speak_text(self: &Arc<Self>, text: String) {
         if !self.hardware_enabled || text.trim().is_empty() {
             return;
         }
@@ -387,35 +400,59 @@ impl AppState {
                 return;
             }
         }
+        self.stop_speaking().await;
+        let gen = self.tts_gen.load(Ordering::SeqCst);
+        let clauses = split_into_clauses(&text);
+        if clauses.is_empty() {
+            return;
+        }
         let args = self.tts_cfg.args.clone();
+        let state = Arc::clone(self);
         tokio::spawn(async move {
-            let mut child = match Command::new(&cmd)
-                .args(&args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(command = %cmd, error = %e, "failed to spawn TTS command");
-                    return;
+            for clause in clauses {
+                let notified = state.tts_cancel.notified();
+                tokio::pin!(notified);
+                if state.tts_gen.load(Ordering::SeqCst) != gen {
+                    break;
                 }
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                if let Err(e) = stdin.write_all(text.as_bytes()).await {
-                    tracing::warn!(command = %cmd, error = %e, "failed to write TTS text to stdin");
+                let mut child = match Command::new(&cmd)
+                    .args(&args)
+                    .kill_on_drop(true)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!(command = %cmd, error = %e, "failed to spawn TTS command");
+                        return;
+                    }
+                };
+                if let Some(mut stdin) = child.stdin.take() {
+                    if let Err(e) = stdin.write_all(clause.as_bytes()).await {
+                        tracing::warn!(command = %cmd, error = %e, "failed to write TTS text to stdin");
+                    }
+                    let _ = stdin.shutdown().await;
+                    drop(stdin);
                 }
-                let _ = stdin.shutdown().await;
-                drop(stdin);
-            }
-            match child.wait().await {
-                Ok(status) if !status.success() => {
-                    tracing::warn!(command = %cmd, status = %status, "TTS command exited non-zero");
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(command = %cmd, error = %e, "failed waiting for TTS command");
+                tokio::select! {
+                    res = child.wait() => {
+                        match res {
+                            Ok(status) if !status.success() => {
+                                tracing::warn!(command = %cmd, status = %status, "TTS command exited non-zero");
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(command = %cmd, error = %e, "failed waiting for TTS command");
+                            }
+                        }
+                    }
+                    _ = &mut notified => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        break;
+                    }
                 }
             }
         });
@@ -449,6 +486,49 @@ impl AppState {
             self.broadcast_snapshot().await;
         }
     }
+}
+
+pub fn split_into_clauses(text: &str) -> Vec<String> {
+    let mut clauses = Vec::new();
+    let mut buf = String::new();
+
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    clauses.push(trimmed.to_string());
+                }
+                buf.clear();
+            }
+            '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';' => {
+                buf.push(ch);
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    clauses.push(trimmed.to_string());
+                }
+                buf.clear();
+            }
+            ',' | '，' => {
+                buf.push(ch);
+                if buf.chars().count() >= 12 {
+                    let trimmed = buf.trim();
+                    if !trimmed.is_empty() {
+                        clauses.push(trimmed.to_string());
+                    }
+                    buf.clear();
+                }
+            }
+            _ => buf.push(ch),
+        }
+    }
+
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        clauses.push(trimmed.to_string());
+    }
+
+    clauses
 }
 
 pub fn unix_now() -> u64 {
@@ -659,4 +739,43 @@ fn demo_entities() -> Vec<SmartEntity> {
             attributes: json!({ "description": "All lights off, thermostat 19°C, DND on" }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_into_clauses_handles_punctuation_newlines_and_short_commas() {
+        assert!(split_into_clauses("").is_empty());
+        assert!(split_into_clauses("   \n  ").is_empty());
+
+        assert_eq!(
+            split_into_clauses("好的，没问题。下一句！真的吗？"),
+            vec!["好的，没问题。", "下一句！", "真的吗？"]
+        );
+
+        assert_eq!(
+            split_into_clauses("First sentence. Second sentence!\nThird line; Fourth?"),
+            vec![
+                "First sentence.",
+                "Second sentence!",
+                "Third line;",
+                "Fourth?"
+            ]
+        );
+
+        assert_eq!(
+            split_into_clauses("This is a long enough clause, and then the rest."),
+            vec![
+                "This is a long enough clause,",
+                "and then the rest."
+            ]
+        );
+
+        assert_eq!(
+            split_into_clauses("Short, kept together."),
+            vec!["Short, kept together."]
+        );
+    }
 }

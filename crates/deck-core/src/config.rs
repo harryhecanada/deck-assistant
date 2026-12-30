@@ -234,6 +234,8 @@ pub struct TtsConfig {
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    #[serde(default)]
+    pub ack_delay_ms: Option<u64>,
 }
 
 #[cfg(test)]

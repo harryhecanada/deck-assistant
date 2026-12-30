@@ -22,7 +22,7 @@ use tower_http::cors::CorsLayer;
 use crate::commands;
 use crate::hardware;
 use crate::smarthome;
-use crate::state::{AppState, WsMessage};
+use crate::state::{unix_now, AppState, WsMessage};
 
 const FALLBACK_STATUS_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -74,6 +74,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/training/status", get(get_training_status))
         .route("/api/training/toggle", post(post_training_toggle))
         .route("/api/tts", post(post_tts))
+        .route("/api/tts/stop", post(post_tts_stop))
         .fallback(serve_ui_asset)
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -326,6 +327,10 @@ async fn post_voice_prompt(
     state.push_turn("user", text.clone(), "voice").await;
 
     if let Some(reply) = commands::try_handle_local_command(&state, &text).await {
+        {
+            let mut hub = state.hub.write().await;
+            hub.followup_until_unix = Some(unix_now() + 8);
+        }
         state.push_turn("assistant", reply.clone(), "local").await;
         state.play_chime(ChimeKind::Done);
         state.speak_text(reply.clone()).await;
@@ -345,6 +350,7 @@ async fn post_voice_prompt(
 
     {
         let mut hub = state.hub.write().await;
+        hub.followup_until_unix = None;
         if hub.assistant_state == AssistantState::Idle {
             if let Ok(s) = hub.assistant_state.transition(&StateEvent::WakeDetected) {
                 hub.assistant_state = s;
@@ -375,9 +381,31 @@ async fn post_voice_prompt(
                 Ok(mut rx) => {
                     let mut reply = String::new();
                     let mut err_msg = None;
-                    while let Some(ev) = rx.recv().await {
+                    let ack_delay_ms = task_state.tts_cfg.ack_delay_ms.filter(|&ms| ms > 0);
+                    let mut got_first_delta = false;
+                    let mut ack_played = false;
+                    let ack_sleep = async {
+                        match ack_delay_ms {
+                            Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    tokio::pin!(ack_sleep);
+                    loop {
+                        let ev = tokio::select! {
+                            ev = rx.recv() => match ev {
+                                Some(ev) => ev,
+                                None => break,
+                            },
+                            _ = &mut ack_sleep, if !ack_played && !got_first_delta && ack_delay_ms.is_some() => {
+                                ack_played = true;
+                                task_state.play_chime(ChimeKind::Wake);
+                                continue;
+                            }
+                        };
                         match ev {
                             HarnessEvent::Delta(chunk) => {
+                                got_first_delta = true;
                                 if !reply.is_empty()
                                     && !chunk.starts_with(' ')
                                     && !reply.ends_with('\n')
@@ -427,6 +455,7 @@ async fn post_voice_prompt(
                 {
                     let mut hub = task_state.hub.write().await;
                     hub.assistant_state = AssistantState::Idle;
+                    hub.followup_until_unix = Some(unix_now() + 8);
                 }
                 let saved_id = task_state
                     .push_turn("assistant", reply.clone(), "harness")
@@ -527,6 +556,10 @@ async fn post_voice_wake(
         hub.assistant_state = next;
         (next, next != prev)
     };
+
+    if next_state == AssistantState::Listening {
+        state.stop_speaking().await;
+    }
 
     if changed {
         if let Some(kw) = body.keyword.as_deref() {
@@ -723,6 +756,7 @@ async fn set_mic_mute(
         hub.device.mic_muted = body.muted;
         if body.muted {
             hub.audio_level = 0.0;
+            hub.followup_until_unix = None;
         }
     }
     let snap = state.snapshot().await;
@@ -1231,6 +1265,11 @@ async fn post_tts(
         );
     }
     state.speak_text(text).await;
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+async fn post_tts_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.stop_speaking().await;
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
@@ -1915,6 +1954,7 @@ mod tests {
         assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
 
         let ok_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1928,5 +1968,77 @@ mod tests {
         assert_eq!(ok_resp.status(), StatusCode::OK);
         let body = json_body(ok_resp).await;
         assert_eq!(body["ok"], true);
+
+        let stop_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tts/stop")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_resp.status(), StatusCode::OK);
+        let stop_body = json_body(stop_resp).await;
+        assert_eq!(stop_body["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn followup_window_sets_on_voice_reply_and_clears_on_mic_mute() {
+        let app = test_app();
+
+        let local_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/prompt")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"set a 1 minute timer"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_resp.status(), StatusCode::OK);
+        let local_body = json_body(local_resp).await;
+        let local_until = local_body["snapshot"]["followup_until_unix"]
+            .as_u64()
+            .expect("followup_until_unix should be set after local command");
+        assert!(local_until >= unix_now());
+
+        let harness_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/prompt")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"hello followup"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(harness_resp.status(), StatusCode::OK);
+        let harness_body = json_body(harness_resp).await;
+        let harness_until = harness_body["snapshot"]["followup_until_unix"]
+            .as_u64()
+            .expect("followup_until_unix should be set after harness reply");
+        assert!(harness_until >= unix_now());
+
+        let mute_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/device/mic-mute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"muted":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mute_resp.status(), StatusCode::OK);
+        let mute_body = json_body(mute_resp).await;
+        assert!(mute_body["snapshot"]["followup_until_unix"].is_null());
     }
 }
