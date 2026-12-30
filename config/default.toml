@@ -1,7 +1,7 @@
 [audio]
 # Capture backend: "auto" (prefers pw-record, falls back to arecord), "pipewire", or "alsa"
 backend = "auto"
-# Any ALSA or PipeWire source name ("default", "deck-farfield-mic", etc.)
+# Any ALSA or PipeWire source name ("default", etc.)
 device = "default"
 sample_rate = 16000
 channels = 1
@@ -39,20 +39,26 @@ background_delegation = true
 # api_key_env = "HA_TOKEN"
 
 [session]
+# Optional session-switching integration (only used on SteamOS / gamescope setups)
 default_exit_mode = "gamescope"
 steam_set_session_bin = "/usr/lib/steamos/steam-set-session"
 
 [ipc]
-socket_path = "/run/user/1000/deck-assistant.sock"
+# Defaults to $XDG_RUNTIME_DIR/deck-assistant.sock (falls back to /tmp/deck-assistant.sock).
+# socket_path = "/run/user/<uid>/deck-assistant.sock"
 
 [web]
-bind = "0.0.0.0:8930"
+# Localhost-only by default; use a reverse proxy / Tailscale / auth token if exposing on LAN.
+bind = "127.0.0.1:8930"
 # Optional directory containing static frontend assets (index.html, styles.css, api.js, app.js).
 # When unset, auto-resolves in order:
 #   1. $HOME/.local/share/deck-assistant/ui
 #   2. /usr/share/deck-assistant/ui
 #   3. Inline API-ready fallback status page
 # ui_dir = "/usr/share/deck-assistant/ui"
+# Optional directory containing custom avatar packs (<id>/manifest.json).
+# When unset, defaults to $HOME/.local/share/deck-assistant/avatars
+# avatars_dir = "/home/<user>/.local/share/deck-assistant/avatars"
 
 [home_assistant]
 # Leave url/token unset to run in interactive demo mode

@@ -54,6 +54,17 @@ async fn main() -> Result<()> {
 
     let harness = build_harness(&cfg.harness)?;
     let state = AppState::new(&cfg, harness, true);
+    state.refresh_ambient_light().await;
+
+    let lux_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            lux_state.refresh_ambient_light().await;
+        }
+    });
 
     smarthome::sync_home_assistant_states(&state).await;
     audio_loop::spawn_audio_listener(Arc::clone(&state), cfg.clone());

@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -5,13 +6,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deck_audio_in::{ChimeKind, ChimePlayer};
 use deck_core::{
-    Alarm, AppConfig, AssistantState, ConversationTurn, DeviceState, HarnessKind, SmartDomain,
-    SmartEntity, Timer, TimerStatus, TrainingConfig, TrainingStatus, TtsConfig, UiSnapshot,
-    API_VERSION,
+    extract_emotion_tag, is_safe_avatar_id, Alarm, AppConfig, AssistantState, ConversationTurn,
+    DeviceState, HarnessKind, SmartDomain, SmartEntity, Timer, TimerStatus, TrainingConfig,
+    TrainingStatus, TtsConfig, UiSnapshot, API_VERSION,
 };
 use deck_harness::AgentHarness;
 use deck_session::detect_current_session;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
@@ -30,6 +31,8 @@ pub enum WsMessage {
         audio_level: f32,
         assistant_state: AssistantState,
         watchdog_health: String,
+        #[serde(default)]
+        avatar_emotion: Option<String>,
     },
     HarnessDelta {
         turn_id: u64,
@@ -58,8 +61,82 @@ pub struct HubState {
     pub ha_token: Option<String>,
     pub media_ducked: bool,
     pub followup_until_unix: Option<u64>,
+    pub active_avatar: String,
+    pub avatar_emotion: String,
+    pub ambient_lux: Option<f32>,
+    pub suggested_theme: Option<String>,
     pub next_timer_id: u64,
     pub next_turn_id: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct PersistedUiState {
+    pub active_avatar: Option<String>,
+}
+
+pub fn ui_state_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".local/share/deck-assistant/ui_state.json"))
+}
+
+pub fn load_persisted_active_avatar(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let state: PersistedUiState = serde_json::from_str(&raw).ok()?;
+    let id = state.active_avatar?.trim().to_string();
+    is_safe_avatar_id(&id).then_some(id)
+}
+
+pub fn save_persisted_active_avatar(path: &Path, active_avatar: &str) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let payload = serde_json::to_string_pretty(&PersistedUiState {
+        active_avatar: Some(active_avatar.to_string()),
+    })
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!("ui_state.{}.{nanos}.tmp", std::process::id()));
+    std::fs::write(&tmp_path, payload)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn validate_active_avatar(id: String, avatars_dir: Option<&str>) -> String {
+    if id == "orb" || id == "face" {
+        return id;
+    }
+    if !is_safe_avatar_id(&id) {
+        return "orb".into();
+    }
+    let dir = avatars_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .map(|home| home.join(".local/share/deck-assistant/avatars"))
+        });
+    if let Some(base) = dir {
+        if let (Ok(canonical_avatars_dir), Ok(canonical_root)) = (
+            std::fs::canonicalize(&base),
+            std::fs::canonicalize(base.join(&id)),
+        ) {
+            if canonical_root.starts_with(&canonical_avatars_dir)
+                && canonical_root.join("manifest.json").is_file()
+            {
+                return id;
+            }
+        }
+    }
+    "orb".into()
 }
 
 pub struct AppState {
@@ -74,6 +151,8 @@ pub struct AppState {
     pub ws_tx: broadcast::Sender<WsMessage>,
     pub hardware_enabled: bool,
     pub ui_dir: Option<String>,
+    pub avatars_dir: Option<String>,
+    pub ui_state_path: Option<PathBuf>,
     pub training_cfg: TrainingConfig,
     pub training_child: Mutex<Option<Child>>,
     pub tts_cfg: TtsConfig,
@@ -99,6 +178,19 @@ impl AppState {
             .clone()
             .filter(|s| !s.trim().is_empty());
 
+        let avatars_dir = cfg
+            .web
+            .avatars_dir
+            .clone()
+            .filter(|s| !s.trim().is_empty());
+
+        let state_path = ui_state_path();
+        let active_avatar = state_path
+            .as_deref()
+            .and_then(load_persisted_active_avatar)
+            .map(|id| validate_active_avatar(id, avatars_dir.as_deref()))
+            .unwrap_or_else(|| "orb".into());
+
         let hub = HubState {
             assistant_state: AssistantState::Idle,
             audio_rms_db: -60.0,
@@ -119,6 +211,10 @@ impl AppState {
             ha_token,
             media_ducked: false,
             followup_until_unix: None,
+            active_avatar,
+            avatar_emotion: "neutral".into(),
+            ambient_lux: None,
+            suggested_theme: None,
             next_timer_id: 1,
             next_turn_id: 2,
         };
@@ -141,6 +237,8 @@ impl AppState {
             ws_tx,
             hardware_enabled,
             ui_dir,
+            avatars_dir,
+            ui_state_path: state_path,
             training_cfg: cfg.training.clone(),
             training_child: Mutex::new(None),
             tts_cfg: cfg.tts.clone(),
@@ -304,6 +402,29 @@ impl AppState {
             media_ducked: hub.media_ducked,
             training,
             followup_until_unix: hub.followup_until_unix,
+            active_avatar: hub.active_avatar.clone(),
+            avatar_emotion: hub.avatar_emotion.clone(),
+            ambient_lux: hub.ambient_lux,
+            suggested_theme: hub.suggested_theme.clone(),
+        }
+    }
+
+    pub async fn refresh_ambient_light(&self) {
+        let lux = tokio::task::spawn_blocking(hardware::read_ambient_lux)
+            .await
+            .ok()
+            .flatten();
+        let theme_changed = {
+            let mut hub = self.hub.write().await;
+            let next_theme =
+                hardware::suggested_theme_with_hysteresis(lux, hub.suggested_theme.as_deref());
+            let changed = hub.suggested_theme != next_theme;
+            hub.ambient_lux = lux;
+            hub.suggested_theme = next_theme;
+            changed
+        };
+        if theme_changed {
+            self.broadcast_snapshot().await;
         }
     }
 
@@ -381,7 +502,12 @@ impl AppState {
     }
 
     pub async fn speak_text(self: &Arc<Self>, text: String) {
-        if !self.hardware_enabled || text.trim().is_empty() {
+        let (emotion, clean_text) = extract_emotion_tag(&text);
+        if let Some(tag) = emotion {
+            let mut hub = self.hub.write().await;
+            hub.avatar_emotion = tag;
+        }
+        if !self.hardware_enabled || clean_text.trim().is_empty() {
             return;
         }
         let Some(cmd) = self
@@ -402,13 +528,22 @@ impl AppState {
         }
         self.stop_speaking().await;
         let gen = self.tts_gen.load(Ordering::SeqCst);
-        let clauses = split_into_clauses(&text);
+        let clauses = split_into_clauses(&clean_text);
         if clauses.is_empty() {
             return;
         }
         let args = self.tts_cfg.args.clone();
         let state = Arc::clone(self);
         tokio::spawn(async move {
+            if state.tts_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            {
+                let mut hub = state.hub.write().await;
+                hub.assistant_state = AssistantState::Speaking;
+            }
+            state.broadcast_snapshot().await;
+
             for clause in clauses {
                 let notified = state.tts_cancel.notified();
                 tokio::pin!(notified);
@@ -426,7 +561,7 @@ impl AppState {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::warn!(command = %cmd, error = %e, "failed to spawn TTS command");
-                        return;
+                        break;
                     }
                 };
                 if let Some(mut stdin) = child.stdin.take() {
@@ -454,6 +589,21 @@ impl AppState {
                         break;
                     }
                 }
+            }
+
+            let transitioned = {
+                let mut hub = state.hub.write().await;
+                if state.tts_gen.load(Ordering::SeqCst) == gen
+                    && hub.assistant_state == AssistantState::Speaking
+                {
+                    hub.assistant_state = AssistantState::Idle;
+                    true
+                } else {
+                    false
+                }
+            };
+            if transitioned {
+                state.broadcast_snapshot().await;
             }
         });
     }
@@ -777,5 +927,37 @@ mod tests {
             split_into_clauses("Short, kept together."),
             vec!["Short, kept together."]
         );
+    }
+
+    #[test]
+    fn ui_state_persistence_round_trip_and_invalid_handling() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("deck-ui-state-test-{unique}"));
+        let state_path = dir.join("nested").join("ui_state.json");
+
+        assert!(load_persisted_active_avatar(&state_path).is_none());
+
+        save_persisted_active_avatar(&state_path, "neko").unwrap();
+        assert_eq!(
+            load_persisted_active_avatar(&state_path).as_deref(),
+            Some("neko")
+        );
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(dir.join("nested"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty());
+
+        std::fs::write(&state_path, "{invalid json").unwrap();
+        assert!(load_persisted_active_avatar(&state_path).is_none());
+
+        std::fs::write(&state_path, r#"{"active_avatar":"../bad"}"#).unwrap();
+        assert!(load_persisted_active_avatar(&state_path).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

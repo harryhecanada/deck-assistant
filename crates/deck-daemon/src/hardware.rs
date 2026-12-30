@@ -95,3 +95,96 @@ pub async fn run_media_hook(cmd: Option<&str>) {
         warn!(cmd = raw, error = %err, "media ducking hook failed");
     }
 }
+
+pub fn read_ambient_lux() -> Option<f32> {
+    read_ambient_lux_from(Path::new("/sys/bus/iio/devices"))
+}
+
+fn read_ambient_lux_from(base: &Path) -> Option<f32> {
+    if !base.is_dir() {
+        return None;
+    }
+    let entries = std::fs::read_dir(base).ok()?;
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if !name.starts_with("iio:device") {
+            continue;
+        }
+        let dir = entry.path();
+        if let Some(lux) = read_sysfs_f32(&dir.join("in_illuminance_input")) {
+            return Some(lux);
+        }
+        if let Some(raw) = read_sysfs_f32(&dir.join("in_illuminance_raw")) {
+            let scale = read_sysfs_f32(&dir.join("in_illuminance_scale")).unwrap_or(1.0);
+            let lux = raw * scale;
+            if lux.is_finite() && lux >= 0.0 {
+                return Some(lux);
+            }
+        }
+    }
+    None
+}
+
+fn read_sysfs_f32(path: &Path) -> Option<f32> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val = raw.trim().parse::<f32>().ok()?;
+    (val.is_finite() && val >= 0.0).then_some(val)
+}
+
+pub fn suggested_theme_with_hysteresis(lux: Option<f32>, current: Option<&str>) -> Option<String> {
+    lux.map(|v| {
+        if v < 25.0 {
+            "night".into()
+        } else if v > 45.0 {
+            "day".into()
+        } else if let Some(cur) = current {
+            cur.to_string()
+        } else if v < 35.0 {
+            "night".into()
+        } else {
+            "day".into()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_theme_hysteresis_prevents_flicker() {
+        assert_eq!(suggested_theme_with_hysteresis(None, None), None);
+        assert_eq!(suggested_theme_with_hysteresis(None, Some("night")), None);
+
+        assert_eq!(
+            suggested_theme_with_hysteresis(Some(20.0), Some("day")).as_deref(),
+            Some("night")
+        );
+        assert_eq!(
+            suggested_theme_with_hysteresis(Some(50.0), Some("night")).as_deref(),
+            Some("day")
+        );
+
+        // Inside [25, 45] band: keep current theme
+        assert_eq!(
+            suggested_theme_with_hysteresis(Some(30.0), Some("day")).as_deref(),
+            Some("day")
+        );
+        assert_eq!(
+            suggested_theme_with_hysteresis(Some(40.0), Some("night")).as_deref(),
+            Some("night")
+        );
+
+        // Inside band with no current theme: split at 35.0
+        assert_eq!(
+            suggested_theme_with_hysteresis(Some(34.9), None).as_deref(),
+            Some("night")
+        );
+        assert_eq!(
+            suggested_theme_with_hysteresis(Some(35.0), None).as_deref(),
+            Some("day")
+        );
+    }
+}

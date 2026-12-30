@@ -6,23 +6,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use deck_audio_in::ChimeKind;
-use deck_core::{AssistantState, StateEvent, TimerStatus, TrainingStatus, UiSnapshot, API_VERSION};
+use deck_core::{
+    extract_emotion_tag, is_safe_avatar_id, AssistantState, AvatarInfo, AvatarManifest, StateEvent,
+    TimerStatus, TrainingStatus, UiSnapshot, ALLOWED_EMOTIONS, API_VERSION,
+};
 use deck_harness::HarnessEvent;
 use deck_session::{detect_current_session, execute_switch_plan, plan_switch, SessionMode};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::commands;
 use crate::hardware;
 use crate::smarthome;
-use crate::state::{unix_now, AppState, WsMessage};
+use crate::state::{save_persisted_active_avatar, unix_now, AppState, WsMessage};
 
 const FALLBACK_STATUS_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -50,8 +53,45 @@ const FALLBACK_STATUS_HTML: &str = r#"<!DOCTYPE html>
 </html>
 "#;
 
+fn is_localhost_origin(origin: &HeaderValue) -> bool {
+    let Ok(raw) = origin.to_str() else {
+        return false;
+    };
+    let Ok(uri) = raw.parse::<Uri>() else {
+        return false;
+    };
+    if !matches!(uri.scheme_str(), Some("http") | Some("https")) {
+        return false;
+    }
+    if raw.ends_with('/') || uri.path_and_query().is_some_and(|pq| pq.as_str() != "/") {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    if authority.as_str().contains('@') {
+        return false;
+    }
+    let host = authority.host();
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let localhost_cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            is_localhost_origin(origin)
+        }))
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    // Keep wildcard CORS strictly on /avatars/* so sandbox="allow-scripts"
+    // opaque-origin iframes (Origin: null) can fetch their own .vrm/.wasm/assets.
+    let avatar_cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
+        .allow_headers(Any);
+
+    let api_router = Router::new()
         .route("/api/health", get(get_health))
         .route("/api/snapshot", get(get_snapshot))
         .route("/ws", get(ws_handler))
@@ -75,8 +115,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/training/toggle", post(post_training_toggle))
         .route("/api/tts", post(post_tts))
         .route("/api/tts/stop", post(post_tts_stop))
+        .route("/api/avatars", get(get_avatars))
+        .route("/api/avatar/select", post(post_avatar_select))
+        .route("/api/avatar/emotion", post(post_avatar_emotion))
+        .layer(localhost_cors);
+
+    let avatar_router = Router::new()
+        .route("/avatars/:id/*path", get(serve_avatar_asset))
+        .layer(avatar_cors);
+
+    Router::new()
+        .merge(api_router)
+        .merge(avatar_router)
         .fallback(serve_ui_asset)
-        .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
@@ -148,10 +199,16 @@ fn content_type_for_path(path: &FsPath) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
         Some("webp") => "image/webp",
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
         Some("wasm") => "application/wasm",
+        Some("vrm") | Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
+        Some("moc3") | Some("bin") => "application/octet-stream",
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
         _ => "application/octet-stream",
     }
 }
@@ -269,22 +326,36 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                 }
             }
             broadcast_msg = rx.recv() => {
-                if let Ok(msg) = broadcast_msg {
-                    if let Ok(text) = serde_json::to_string(&msg) {
-                        if sender.send(Message::Text(text)).await.is_err() {
-                            break;
+                match broadcast_msg {
+                    Ok(msg) => {
+                        if let Ok(text) = serde_json::to_string(&msg) {
+                            if sender.send(Message::Text(text)).await.is_err() {
+                                break;
+                            }
                         }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let fresh = WsMessage::Snapshot {
+                            snapshot: state.snapshot().await,
+                        };
+                        if let Ok(text) = serde_json::to_string(&fresh) {
+                            if sender.send(Message::Text(text)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             _ = tick_interval.tick() => {
-                let (rms_db, level, st, health) = {
+                let (rms_db, level, st, health, emotion) = {
                     let hub = state.hub.read().await;
                     (
                         hub.audio_rms_db,
                         hub.audio_level,
                         hub.assistant_state,
                         hub.watchdog_health.clone(),
+                        hub.avatar_emotion.clone(),
                     )
                 };
                 let active = st != AssistantState::Idle || level > 0.05;
@@ -295,6 +366,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                         audio_level: level,
                         assistant_state: st,
                         watchdog_health: health,
+                        avatar_emotion: Some(emotion),
                     };
                     if let Ok(text) = serde_json::to_string(&tick) {
                         if sender.send(Message::Text(text)).await.is_err() {
@@ -303,6 +375,103 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                     }
                 }
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LeadingEmotionStripper {
+    buf: String,
+    done: bool,
+    first_emotion: Option<String>,
+    stripped_any: bool,
+}
+
+impl LeadingEmotionStripper {
+    fn emotion(&self) -> Option<&str> {
+        self.first_emotion.as_deref()
+    }
+
+    fn push(&mut self, chunk: &str) -> Option<String> {
+        if self.done {
+            return (!chunk.is_empty()).then(|| chunk.to_string());
+        }
+        self.buf.push_str(chunk);
+        self.drain_ready()
+    }
+
+    fn drain_ready(&mut self) -> Option<String> {
+        loop {
+            let trimmed = self.buf.trim_start();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (close_ch, after_open) = if let Some(s) = trimmed.strip_prefix('[') {
+                (']', s)
+            } else if let Some(s) = trimmed.strip_prefix('【') {
+                ('】', s)
+            } else {
+                self.done = true;
+                let out = if self.stripped_any {
+                    let s = trimmed.to_string();
+                    self.buf.clear();
+                    s
+                } else {
+                    std::mem::take(&mut self.buf)
+                };
+                return Some(out);
+            };
+
+            let Some(end_idx) = after_open.find(close_ch) else {
+                if self.buf.chars().count() > 32 {
+                    self.done = true;
+                    let out = if self.stripped_any {
+                        let s = trimmed.to_string();
+                        self.buf.clear();
+                        s
+                    } else {
+                        std::mem::take(&mut self.buf)
+                    };
+                    return Some(out);
+                }
+                return None;
+            };
+
+            let tag = after_open[..end_idx].trim().to_ascii_lowercase();
+            if !ALLOWED_EMOTIONS.contains(&tag.as_str()) {
+                self.done = true;
+                let out = if self.stripped_any {
+                    let s = trimmed.to_string();
+                    self.buf.clear();
+                    s
+                } else {
+                    std::mem::take(&mut self.buf)
+                };
+                return Some(out);
+            }
+
+            if self.first_emotion.is_none() {
+                self.first_emotion = Some(tag);
+            }
+            self.stripped_any = true;
+            let remainder = after_open[end_idx + close_ch.len_utf8()..]
+                .trim_start()
+                .to_string();
+            self.buf = remainder;
+        }
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        self.done = true;
+        if self.buf.trim().is_empty() {
+            self.buf.clear();
+            None
+        } else if self.stripped_any {
+            let out = self.buf.trim_start().to_string();
+            self.buf.clear();
+            Some(out)
+        } else {
+            Some(std::mem::take(&mut self.buf))
         }
     }
 }
@@ -327,13 +496,17 @@ async fn post_voice_prompt(
     state.push_turn("user", text.clone(), "voice").await;
 
     if let Some(reply) = commands::try_handle_local_command(&state, &text).await {
+        let (emotion, clean_reply) = extract_emotion_tag(&reply);
         {
             let mut hub = state.hub.write().await;
             hub.followup_until_unix = Some(unix_now() + 8);
+            hub.avatar_emotion = emotion.unwrap_or_else(|| "neutral".into());
         }
-        state.push_turn("assistant", reply.clone(), "local").await;
+        if !clean_reply.trim().is_empty() {
+            state.push_turn("assistant", clean_reply.clone(), "local").await;
+        }
         state.play_chime(ChimeKind::Done);
-        state.speak_text(reply.clone()).await;
+        state.speak_text(clean_reply.clone()).await;
         let snap = state.snapshot().await;
         let _ = state.ws_tx.send(WsMessage::Snapshot {
             snapshot: snap.clone(),
@@ -342,7 +515,7 @@ async fn post_voice_prompt(
             StatusCode::OK,
             Json(json!({
                 "handled_locally": true,
-                "reply": reply,
+                "reply": clean_reply,
                 "snapshot": snap,
             })),
         );
@@ -381,6 +554,7 @@ async fn post_voice_prompt(
                 Ok(mut rx) => {
                     let mut reply = String::new();
                     let mut err_msg = None;
+                    let mut stripper = LeadingEmotionStripper::default();
                     let ack_delay_ms = task_state.tts_cfg.ack_delay_ms.filter(|&ms| ms > 0);
                     let mut got_first_delta = false;
                     let mut ack_played = false;
@@ -406,19 +580,22 @@ async fn post_voice_prompt(
                         match ev {
                             HarnessEvent::Delta(chunk) => {
                                 got_first_delta = true;
-                                if !reply.is_empty()
-                                    && !chunk.starts_with(' ')
-                                    && !reply.ends_with('\n')
-                                {
-                                    reply.push('\n');
+                                if let Some(clean_delta) = stripper.push(&chunk) {
+                                    reply.push_str(&clean_delta);
+                                    let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
+                                        turn_id,
+                                        delta: clean_delta,
+                                    });
                                 }
-                                reply.push_str(&chunk);
-                                let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
-                                    turn_id,
-                                    delta: chunk,
-                                });
                             }
                             HarnessEvent::ToolCall { name, args } => {
+                                if let Some(pending) = stripper.finish() {
+                                    reply.push_str(&pending);
+                                    let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
+                                        turn_id,
+                                        delta: pending,
+                                    });
+                                }
                                 let snippet = format!("[tool:{name} {args}]");
                                 reply.push_str(&snippet);
                                 let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
@@ -426,7 +603,16 @@ async fn post_voice_prompt(
                                     delta: snippet,
                                 });
                             }
-                            HarnessEvent::Done => break,
+                            HarnessEvent::Done => {
+                                if let Some(pending) = stripper.finish() {
+                                    reply.push_str(&pending);
+                                    let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
+                                        turn_id,
+                                        delta: pending,
+                                    });
+                                }
+                                break;
+                            }
                             HarnessEvent::Error(msg) => {
                                 err_msg = Some(msg);
                                 break;
@@ -436,7 +622,7 @@ async fn post_voice_prompt(
                     if let Some(msg) = err_msg {
                         Err(msg)
                     } else {
-                        Ok(reply)
+                        Ok((stripper.emotion().map(ToOwned::to_owned), reply))
                     }
                 }
                 Err(err) => Err(err.to_string()),
@@ -451,21 +637,28 @@ async fn post_voice_prompt(
         task_state.unduck_media().await;
 
         let resp = match result {
-            Ok(reply) => {
+            Ok((stream_emotion, reply)) => {
+                let (fallback_emotion, clean_reply) = extract_emotion_tag(&reply);
+                let emotion = stream_emotion.or(fallback_emotion);
                 {
                     let mut hub = task_state.hub.write().await;
                     hub.assistant_state = AssistantState::Idle;
                     hub.followup_until_unix = Some(unix_now() + 8);
+                    hub.avatar_emotion = emotion.unwrap_or_else(|| "neutral".into());
                 }
-                let saved_id = task_state
-                    .push_turn("assistant", reply.clone(), "harness")
-                    .await;
+                let saved_id = if clean_reply.trim().is_empty() {
+                    0
+                } else {
+                    task_state
+                        .push_turn("assistant", clean_reply.clone(), "harness")
+                        .await
+                };
                 let _ = task_state.ws_tx.send(WsMessage::HarnessDone {
                     turn_id: saved_id,
-                    reply: reply.clone(),
+                    reply: clean_reply.clone(),
                 });
                 task_state.play_chime(ChimeKind::Done);
-                task_state.speak_text(reply.clone()).await;
+                task_state.speak_text(clean_reply.clone()).await;
                 let snap = task_state.snapshot().await;
                 let _ = task_state.ws_tx.send(WsMessage::Snapshot {
                     snapshot: snap.clone(),
@@ -474,7 +667,7 @@ async fn post_voice_prompt(
                     StatusCode::OK,
                     Json(json!({
                         "handled_locally": false,
-                        "reply": reply,
+                        "reply": clean_reply,
                         "snapshot": snap,
                     })),
                 )
@@ -1264,13 +1457,297 @@ async fn post_tts(
             Json(json!({ "error": "tts text cannot be empty" })),
         );
     }
+    let has_emotion = extract_emotion_tag(&text).0.is_some();
     state.speak_text(text).await;
+    if has_emotion {
+        state.broadcast_snapshot().await;
+    }
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
 
 async fn post_tts_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     state.stop_speaking().await;
     (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+pub fn resolve_avatars_dir(configured: Option<&str>) -> Option<PathBuf> {
+    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(raw));
+    }
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".local/share/deck-assistant/avatars"))
+}
+
+fn builtin_avatars() -> Vec<AvatarInfo> {
+    vec![
+        AvatarInfo {
+            id: "orb".into(),
+            name: "Ambient Orb".into(),
+            kind: "orb".into(),
+            builtin: true,
+            entry: None,
+            fps_cap: 30,
+            description: "Minimal reactive ambient orb.".into(),
+            layers: None,
+        },
+        AvatarInfo {
+            id: "face".into(),
+            name: "Vector Face".into(),
+            kind: "face".into(),
+            builtin: true,
+            entry: None,
+            fps_cap: 30,
+            description: "Expressive vector face with emotion states.".into(),
+            layers: None,
+        },
+    ]
+}
+
+fn scan_avatars(avatars_dir: Option<&FsPath>) -> Vec<AvatarInfo> {
+    let mut avatars = builtin_avatars();
+    let Some(dir) = avatars_dir else {
+        return avatars;
+    };
+    let Ok(canonical_avatars_dir) = std::fs::canonicalize(dir) else {
+        return avatars;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return avatars;
+    };
+
+    let mut custom = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(folder_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_safe_avatar_id(folder_name) {
+            tracing::warn!(folder = %folder_name, "skipping avatar directory with invalid id");
+            continue;
+        }
+        let Ok(canonical_root) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canonical_root.starts_with(&canonical_avatars_dir) {
+            tracing::warn!(folder = %folder_name, "skipping avatar directory escaping avatars_dir via symlink");
+            continue;
+        }
+        let manifest_path = canonical_root.join("manifest.json");
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let raw = match std::fs::read_to_string(&manifest_path) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(path = %manifest_path.display(), error = %err, "failed to read avatar manifest");
+                continue;
+            }
+        };
+        let mut manifest: AvatarManifest = match serde_json::from_str(&raw) {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(path = %manifest_path.display(), error = %err, "failed to parse avatar manifest");
+                continue;
+            }
+        };
+        if !is_safe_avatar_id(&manifest.id) {
+            tracing::warn!(id = %manifest.id, path = %manifest_path.display(), "skipping avatar manifest with invalid id");
+            continue;
+        }
+        if manifest.id != folder_name {
+            tracing::warn!(
+                id = %manifest.id,
+                folder = %folder_name,
+                "skipping avatar manifest whose id does not match directory name"
+            );
+            continue;
+        }
+        if manifest.id == "orb" || manifest.id == "face" {
+            tracing::warn!(id = %manifest.id, "skipping avatar manifest colliding with built-in id");
+            continue;
+        }
+        manifest.builtin = false;
+        custom.push(manifest);
+    }
+
+    custom.sort_by(|a, b| a.id.cmp(&b.id));
+    avatars.extend(custom);
+    avatars
+}
+
+async fn get_avatars(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let dir = resolve_avatars_dir(state.avatars_dir.as_deref());
+    let avatars = scan_avatars(dir.as_deref());
+    let active_id = state.hub.read().await.active_avatar.clone();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "active_id": active_id,
+            "avatars": avatars,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct SelectAvatarBody {
+    id: String,
+}
+
+async fn post_avatar_select(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<SelectAvatarBody>,
+) -> impl IntoResponse {
+    let id = body.id.trim().to_string();
+    if !is_safe_avatar_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid avatar id" })),
+        );
+    }
+    let dir = resolve_avatars_dir(state.avatars_dir.as_deref());
+    let avatars = scan_avatars(dir.as_deref());
+    if !avatars.iter().any(|a| a.id == id) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("avatar '{id}' not found") })),
+        );
+    }
+    {
+        let mut hub = state.hub.write().await;
+        hub.active_avatar = id.clone();
+    }
+    if let Some(path) = state.ui_state_path.as_deref() {
+        if let Err(err) = save_persisted_active_avatar(path, &id) {
+            tracing::warn!(path = %path.display(), error = %err, "failed to persist active avatar");
+        }
+    }
+    let snapshot = state.snapshot().await;
+    let _ = state.ws_tx.send(WsMessage::Snapshot {
+        snapshot: snapshot.clone(),
+    });
+    (
+        StatusCode::OK,
+        Json(json!({
+            "active_id": id,
+            "snapshot": snapshot,
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+struct EmotionBody {
+    emotion: String,
+}
+
+async fn post_avatar_emotion(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<EmotionBody>,
+) -> impl IntoResponse {
+    let emotion = body.emotion.trim().to_ascii_lowercase();
+    if !ALLOWED_EMOTIONS.contains(&emotion.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("invalid emotion '{emotion}'"),
+                "allowed": ALLOWED_EMOTIONS,
+            })),
+        );
+    }
+    {
+        let mut hub = state.hub.write().await;
+        hub.avatar_emotion = emotion.clone();
+    }
+    let snapshot = state.snapshot().await;
+    let _ = state.ws_tx.send(WsMessage::Snapshot {
+        snapshot: snapshot.clone(),
+    });
+    (
+        StatusCode::OK,
+        Json(json!({
+            "emotion": emotion,
+            "snapshot": snapshot,
+        })),
+    )
+}
+
+async fn serve_avatar_asset(
+    method: Method,
+    State(state): State<Arc<AppState>>,
+    Path((id, rel_path)): Path<(String, String)>,
+) -> Response {
+    if !is_safe_avatar_id(&id) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    if rel_path.contains("..") || rel_path.contains('\\') || rel_path.contains('\0') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let Some(avatars_dir) = resolve_avatars_dir(state.avatars_dir.as_deref()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(canonical_avatars_dir) = tokio::fs::canonicalize(&avatars_dir).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let avatar_root = avatars_dir.join(&id);
+    let Ok(canonical_root) = tokio::fs::canonicalize(&avatar_root).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canonical_root.starts_with(&canonical_avatars_dir)
+        || !canonical_root.join("manifest.json").is_file()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let rel = rel_path.trim_start_matches('/');
+    if rel.is_empty() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let candidate = avatar_root.join(rel);
+    let Ok(canonical_target) = tokio::fs::canonicalize(&candidate).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    if !canonical_target.starts_with(&canonical_root) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let content_type = content_type_for_path(&canonical_target);
+
+    if method == Method::HEAD {
+        let Ok(meta) = tokio::fs::metadata(&canonical_target).await else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !meta.is_file() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let mut resp = StatusCode::OK.into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type),
+        );
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
+        if let Ok(len) = HeaderValue::from_str(&meta.len().to_string()) {
+            resp.headers_mut().insert(header::CONTENT_LENGTH, len);
+        }
+        return resp;
+    }
+
+    if !canonical_target.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    match tokio::fs::read(&canonical_target).await {
+        Ok(bytes) => build_asset_response(StatusCode::OK, content_type, bytes),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 #[cfg(test)]
@@ -1287,7 +1764,8 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.web.ui_dir = ui_dir;
         let harness = build_harness(&cfg.harness).unwrap();
-        let state = AppState::new(&cfg, harness, false);
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
         build_router(state)
     }
 
@@ -1879,7 +2357,8 @@ mod tests {
         cfg.training.args = vec!["5".into()];
         cfg.training.inbox_dir = Some(inbox.to_string_lossy().into_owned());
         let harness = build_harness(&cfg.harness).unwrap();
-        let state = AppState::new(&cfg, harness, false);
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
         let app = build_router(state);
 
         let st_resp = app
@@ -2040,5 +2519,569 @@ mod tests {
         assert_eq!(mute_resp.status(), StatusCode::OK);
         let mute_body = json_body(mute_resp).await;
         assert!(mute_body["snapshot"]["followup_until_unix"].is_null());
+    }
+
+    #[tokio::test]
+    async fn avatars_list_select_and_static_serving() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("deck-avatars-test-{unique}"));
+        let custom_dir = dir.join("neko");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::write(
+            custom_dir.join("manifest.json"),
+            r#"{"id":"neko","name":"Neko Bot","kind":"iframe","entry":"index.html"}"#,
+        )
+        .unwrap();
+        std::fs::write(custom_dir.join("index.html"), "<h1>Neko</h1>").unwrap();
+        std::fs::write(custom_dir.join("model.vrm"), b"glTF").unwrap();
+
+        // Invalid manifest should be skipped gracefully
+        let bad_dir = dir.join("broken");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("manifest.json"), "{not json").unwrap();
+
+        // Colliding built-in id should be skipped
+        let orb_dir = dir.join("orb");
+        std::fs::create_dir_all(&orb_dir).unwrap();
+        std::fs::write(
+            orb_dir.join("manifest.json"),
+            r#"{"id":"orb","name":"Fake Orb","kind":"orb"}"#,
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        cfg.web.avatars_dir = Some(dir.to_string_lossy().into_owned());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(state);
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/avatars")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = json_body(list_resp).await;
+        assert_eq!(list_body["active_id"], "orb");
+        let ids: Vec<&str> = list_body["avatars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["orb", "face", "neko"]);
+
+        let missing_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/avatar/select")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id":"does-not-exist"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+        let select_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/avatar/select")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"id":"neko"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(select_resp.status(), StatusCode::OK);
+        let select_body = json_body(select_resp).await;
+        assert_eq!(select_body["active_id"], "neko");
+        assert_eq!(select_body["snapshot"]["active_avatar"], "neko");
+
+        let html_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/avatars/neko/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(html_resp.status(), StatusCode::OK);
+        assert_eq!(
+            html_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/html; charset=utf-8"
+        );
+
+        let vrm_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/avatars/neko/model.vrm")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vrm_resp.status(), StatusCode::OK);
+        assert_eq!(
+            vrm_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "model/gltf-binary"
+        );
+
+        let traversal_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/avatars/neko/%2e%2e/broken/manifest.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            traversal_resp.status() == StatusCode::BAD_REQUEST
+                || traversal_resp.status() == StatusCode::NOT_FOUND
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_prompt_extracts_emotion_tag_and_strips_reply() {
+        let app = test_app();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/prompt")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"[happy] Hello there!"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        assert_eq!(body["reply"], "Hello there!");
+        assert_eq!(body["snapshot"]["avatar_emotion"], "happy");
+    }
+
+    #[tokio::test]
+    async fn avatar_emotion_endpoint_validates_and_updates_snapshot() {
+        let app = test_app();
+
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/avatar/emotion")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"emotion":"angry"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/avatar/emotion")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"emotion":"HAPPY"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = json_body(ok_resp).await;
+        assert_eq!(body["emotion"], "happy");
+        assert_eq!(body["snapshot"]["avatar_emotion"], "happy");
+    }
+
+    #[tokio::test]
+    async fn voice_prompt_resets_emotion_to_neutral_and_skips_empty_turn() {
+        let app = test_app();
+
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/prompt")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"[happy] Hi!"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = json_body(r1).await;
+        assert_eq!(b1["snapshot"]["avatar_emotion"], "happy");
+
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/prompt")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"Plain reply"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = json_body(r2).await;
+        assert_eq!(b2["snapshot"]["avatar_emotion"], "neutral");
+
+        let turns_before = b2["snapshot"]["conversation"].as_array().unwrap().len();
+        let r3 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/prompt")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"[excited]"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let b3 = json_body(r3).await;
+        assert_eq!(b3["reply"], "");
+        assert_eq!(b3["snapshot"]["avatar_emotion"], "excited");
+        // Only the user turn should have been pushed, not an empty assistant turn
+        let turns_after = b3["snapshot"]["conversation"].as_array().unwrap().len();
+        assert_eq!(turns_after, turns_before + 1);
+    }
+
+    #[tokio::test]
+    async fn serve_avatar_asset_blocks_symlink_escape_and_requires_manifest() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("deck-avatar-sec-test-{unique}"));
+        let avatars_dir = root.join("avatars");
+        let neko_dir = avatars_dir.join("neko");
+        let no_manifest_dir = avatars_dir.join("raw");
+        let secret_file = root.join("secret.txt");
+        std::fs::create_dir_all(&neko_dir).unwrap();
+        std::fs::create_dir_all(&no_manifest_dir).unwrap();
+        std::fs::write(
+            neko_dir.join("manifest.json"),
+            r#"{"id":"neko","name":"Neko","kind":"iframe","entry":"index.html"}"#,
+        )
+        .unwrap();
+        std::fs::write(neko_dir.join("index.html"), "<h1>Safe</h1>").unwrap();
+        std::fs::write(no_manifest_dir.join("index.html"), "<h1>No Manifest</h1>").unwrap();
+        std::fs::write(&secret_file, "TOP_SECRET").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret_file, neko_dir.join("leak.txt")).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        cfg.web.avatars_dir = Some(avatars_dir.to_string_lossy().into_owned());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(state);
+
+        #[cfg(unix)]
+        {
+            let leak_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/avatars/neko/leak.txt")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(leak_resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let no_manifest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/avatars/raw/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_manifest_resp.status(), StatusCode::NOT_FOUND);
+
+        let head_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("HEAD")
+                    .uri("/avatars/neko/index.html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "13"
+        );
+        let head_body = axum::body::to_bytes(head_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(head_body.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn leading_emotion_stripper_handles_split_and_duplicate_tags() {
+        let mut s = LeadingEmotionStripper::default();
+        assert_eq!(s.push("[hap"), None);
+        assert_eq!(s.push("py] "), None);
+        assert_eq!(s.emotion(), Some("happy"));
+        assert_eq!(s.push("Hello!"), Some("Hello!".into()));
+        assert_eq!(s.push(" More"), Some(" More".into()));
+
+        let mut s2 = LeadingEmotionStripper::default();
+        assert_eq!(s2.push("【happy】 [curious] Hi!"), Some("Hi!".into()));
+        assert_eq!(s2.emotion(), Some("happy"));
+
+        let mut s3 = LeadingEmotionStripper::default();
+        assert_eq!(s3.push("[unknown] Keep"), Some("[unknown] Keep".into()));
+        assert_eq!(s3.emotion(), None);
+
+        let mut s4 = LeadingEmotionStripper::default();
+        assert_eq!(s4.push("[incomplete"), None);
+        assert_eq!(s4.finish(), Some("[incomplete".into()));
+    }
+
+    #[test]
+    fn leading_emotion_stripper_handles_bpe_split_tokens_and_whitespace_tail() {
+        let mut s = LeadingEmotionStripper::default();
+        let mut reply = String::new();
+        for chunk in ["[", "happy", "]", " Hello"] {
+            if let Some(clean) = s.push(chunk) {
+                reply.push_str(&clean);
+            }
+        }
+        if let Some(tail) = s.finish() {
+            reply.push_str(&tail);
+        }
+        assert_eq!(reply, "Hello");
+        assert_eq!(s.emotion(), Some("happy"));
+
+        let mut s_ws = LeadingEmotionStripper::default();
+        assert_eq!(s_ws.push("["), None);
+        assert_eq!(s_ws.push("curious"), None);
+        assert_eq!(s_ws.push("]"), None);
+        assert_eq!(s_ws.push("   \n\t "), None);
+        assert_eq!(s_ws.finish(), None);
+        assert_eq!(s_ws.emotion(), Some("curious"));
+    }
+
+    #[tokio::test]
+    async fn cors_restricts_api_to_localhost_and_allows_opaque_avatar_origins() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("deck-cors-test-{unique}"));
+        let neko_dir = dir.join("neko");
+        std::fs::create_dir_all(&neko_dir).unwrap();
+        std::fs::write(
+            neko_dir.join("manifest.json"),
+            r#"{"id":"neko","name":"Neko","kind":"iframe","entry":"index.html"}"#,
+        )
+        .unwrap();
+        std::fs::write(neko_dir.join("model.vrm"), b"glTF").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        cfg.web.avatars_dir = Some(dir.to_string_lossy().into_owned());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(state);
+
+        // Evil, opaque, and lookalike origins must not receive ACAO on /api/health
+        for blocked_origin in [
+            "https://evil.example",
+            "null",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://localhost@evil.example",
+            "http://localhost:8930/extra",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header(header::ORIGIN, blocked_origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "expected no ACAO header for blocked origin {blocked_origin}"
+            );
+        }
+
+        // Preflight from evil origin on /api/health must not allow it
+        let evil_preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(evil_preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+
+        // Localhost origins are echoed back on /api/health (and preflight)
+        for allowed_origin in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8930",
+            "https://127.0.0.1:8443",
+            "http://localhost",
+            "http://localhost:5173",
+            "https://localhost:8443",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header(header::ORIGIN, allowed_origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some(allowed_origin),
+                "expected ACAO echo for allowed origin {allowed_origin}"
+            );
+        }
+
+        let local_preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/api/voice/prompt")
+                    .header(header::ORIGIN, "http://127.0.0.1:8930")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            local_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:8930")
+        );
+
+        // Requests without an Origin header (native UI, curl, deck-cli) work normally
+        let no_origin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_origin_resp.status(), StatusCode::OK);
+        assert!(no_origin_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+
+        // /avatars/* keeps wildcard CORS so sandboxed opaque-origin iframes can fetch assets
+        let avatar_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/avatars/neko/model.vrm")
+                    .header(header::ORIGIN, "null")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(avatar_resp.status(), StatusCode::OK);
+        assert_eq!(
+            avatar_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        let avatar_preflight = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/avatars/neko/model.vrm")
+                    .header(header::ORIGIN, "null")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            avatar_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

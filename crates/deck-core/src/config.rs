@@ -309,13 +309,16 @@ impl Default for IpcConfig {
 pub struct WebConfig {
     pub bind: String,
     pub ui_dir: Option<String>,
+    pub avatars_dir: Option<String>,
 }
 
 impl Default for WebConfig {
     fn default() -> Self {
         Self {
-            bind: "0.0.0.0:8930".into(),
+            // Localhost-only by default; use a reverse proxy / Tailscale / auth token if exposing on LAN.
+            bind: "127.0.0.1:8930".into(),
             ui_dir: None,
+            avatars_dir: None,
         }
     }
 }
@@ -364,7 +367,7 @@ mod tests {
         assert_eq!(cfg.harness.kind, HarnessKind::StdioCli);
         assert!(cfg.harness.background_delegation);
         assert_eq!(cfg.session.default_exit_mode, "gamescope");
-        assert_eq!(cfg.web.bind, "0.0.0.0:8930");
+        assert_eq!(cfg.web.bind, "127.0.0.1:8930");
         assert_eq!(cfg.web.ui_dir, None);
     }
 

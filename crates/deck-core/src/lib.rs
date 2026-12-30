@@ -8,8 +8,9 @@ pub use config::{
     IpcConfig, SessionConfig, TrainingConfig, TtsConfig, WakeConfig, WakeMode, WebConfig,
 };
 pub use domain::{
-    Alarm, ConversationTurn, DeviceState, SmartDomain, SmartEntity, Timer, TimerStatus,
-    TrainingStatus, UiSnapshot, API_VERSION,
+    extract_emotion_tag, is_safe_avatar_id, Alarm, AvatarInfo, AvatarLayers, AvatarManifest,
+    ConversationTurn, DeviceState, SmartDomain, SmartEntity, Timer, TimerStatus, TrainingStatus,
+    UiSnapshot, ALLOWED_EMOTIONS, API_VERSION,
 };
 pub use ipc::{decode_ndjson_line, encode_ndjson_line, AssistantEvent, IpcRequest, IpcResponse};
 pub use state::{AssistantState, StateEvent, StateTransitionError};
