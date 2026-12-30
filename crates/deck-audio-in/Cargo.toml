@@ -1,0 +1,13 @@
+[package]
+name = "deck-audio-in"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+live-audio = ["dep:cpal"]
+
+[dependencies]
+cpal = { workspace = true, optional = true }
+thiserror.workspace = true

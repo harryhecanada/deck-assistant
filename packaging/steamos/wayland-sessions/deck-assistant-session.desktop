@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Home Assistant Mode
+Comment=Dedicated always-on voice assistant session for Steam Deck
+Exec=/usr/bin/start-deck-assistant-session
+Type=Application
+DesktopNames=deck-assistant

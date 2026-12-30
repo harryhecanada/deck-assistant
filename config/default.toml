@@ -1,0 +1,42 @@
+[audio]
+# Any ALSA or PipeWire source name ("default", "deck-farfield-mic", etc.)
+device = "default"
+sample_rate = 16000
+channels = 1
+pre_roll_ms = 1500
+# Optional media-only ducking hooks (leaves voice TTS unmuted while ducking music/games)
+# duck_media_cmd = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.25"
+# unduck_media_cmd = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 1.0"
+
+[wake]
+keyword = "hey deck"
+model_path = "/usr/share/deck-assistant/models/wake_mono.onnx"
+threshold = 0.65
+vad_energy_db = -38.0
+vad_hangover_frames = 15
+watchdog_stall_secs = 5
+watchdog_silent_frames = 500
+
+[harness]
+kind = "stdio_cli"
+command = "cat"
+args = []
+fast_turn_timeout_ms = 2500
+background_delegation = true
+# For OpenAI-compatible endpoints:
+# kind = "openai_compat"
+# base_url = "http://127.0.0.1:8080"
+# model = "default"
+# api_key_env = "OPENAI_API_KEY"
+#
+# For Home Assistant Assist:
+# kind = "home_assistant"
+# base_url = "http://homeassistant.local:8123"
+# api_key_env = "HA_TOKEN"
+
+[session]
+default_exit_mode = "gamescope"
+steam_set_session_bin = "/usr/lib/steamos/steam-set-session"
+
+[ipc]
+socket_path = "/run/user/1000/deck-assistant.sock"

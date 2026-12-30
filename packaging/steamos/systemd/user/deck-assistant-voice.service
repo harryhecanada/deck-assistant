@@ -1,0 +1,13 @@
+[Unit]
+Description=Deck Assistant Always-On Voice Daemon
+PartOf=deck-assistant-session.target
+After=pipewire.service wireplumber.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/deck-assistantd --config /etc/deck-assistant/config.toml
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=deck-assistant-session.target

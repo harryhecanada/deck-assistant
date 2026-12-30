@@ -1,0 +1,19 @@
+[package]
+name = "deck-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "deck-assistantd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+deck-core = { path = "../deck-core" }
+deck-harness = { path = "../deck-harness" }
+deck-session = { path = "../deck-session" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

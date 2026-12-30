@@ -1,0 +1,193 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse config TOML: {0}")]
+    Parse(#[from] toml::de::Error),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppConfig {
+    pub audio: AudioConfig,
+    pub wake: WakeConfig,
+    pub harness: HarnessConfig,
+    pub session: SessionConfig,
+    pub ipc: IpcConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            audio: AudioConfig::default(),
+            wake: WakeConfig::default(),
+            harness: HarnessConfig::default(),
+            session: SessionConfig::default(),
+            ipc: IpcConfig::default(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
+        Ok(toml::from_str(raw)?)
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
+        let content = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::from_toml_str(&content)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AudioConfig {
+    pub device: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub pre_roll_ms: u32,
+    pub duck_media_cmd: Option<String>,
+    pub unduck_media_cmd: Option<String>,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            device: "default".into(),
+            sample_rate: 16_000,
+            channels: 1,
+            pre_roll_ms: 1500,
+            duck_media_cmd: None,
+            unduck_media_cmd: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WakeConfig {
+    pub keyword: String,
+    pub model_path: PathBuf,
+    pub threshold: f32,
+    pub vad_energy_db: f32,
+    pub vad_hangover_frames: usize,
+    pub watchdog_stall_secs: u64,
+    pub watchdog_silent_frames: usize,
+}
+
+impl Default for WakeConfig {
+    fn default() -> Self {
+        Self {
+            keyword: "hey deck".into(),
+            model_path: PathBuf::from("/usr/share/deck-assistant/models/wake_mono.onnx"),
+            threshold: 0.65,
+            vad_energy_db: -38.0,
+            vad_hangover_frames: 15,
+            watchdog_stall_secs: 5,
+            watchdog_silent_frames: 500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    StdioCli,
+    OpenAiCompat,
+    HomeAssistant,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HarnessConfig {
+    pub kind: HarnessKind,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub api_key_env: Option<String>,
+    pub system_prompt: Option<String>,
+    pub fast_turn_timeout_ms: u64,
+    pub background_delegation: bool,
+}
+
+impl Default for HarnessConfig {
+    fn default() -> Self {
+        Self {
+            kind: HarnessKind::StdioCli,
+            command: Some("cat".into()),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            base_url: None,
+            model: None,
+            api_key_env: None,
+            system_prompt: None,
+            fast_turn_timeout_ms: 2500,
+            background_delegation: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SessionConfig {
+    pub default_exit_mode: String,
+    pub steam_set_session_bin: PathBuf,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            default_exit_mode: "gamescope".into(),
+            steam_set_session_bin: PathBuf::from("/usr/lib/steamos/steam-set-session"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct IpcConfig {
+    pub socket_path: PathBuf,
+}
+
+impl Default for IpcConfig {
+    fn default() -> Self {
+        let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
+        Self {
+            socket_path: PathBuf::from(runtime_dir).join("deck-assistant.sock"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_default_config_toml() {
+        let raw = include_str!("../../../config/default.toml");
+        let cfg = AppConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.audio.device, "default");
+        assert_eq!(cfg.audio.sample_rate, 16_000);
+        assert_eq!(cfg.audio.channels, 1);
+        assert_eq!(cfg.wake.keyword, "hey deck");
+        assert_eq!(cfg.wake.watchdog_stall_secs, 5);
+        assert_eq!(cfg.harness.kind, HarnessKind::StdioCli);
+        assert!(cfg.harness.background_delegation);
+        assert_eq!(cfg.session.default_exit_mode, "gamescope");
+    }
+}

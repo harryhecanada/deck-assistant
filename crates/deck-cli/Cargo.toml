@@ -1,0 +1,24 @@
+[package]
+name = "deck-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "deck-assistant"
+path = "src/main.rs"
+
+[features]
+default = []
+live-audio = ["deck-audio-in/live-audio"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+deck-audio-in = { path = "../deck-audio-in" }
+deck-core = { path = "../deck-core" }
+deck-harness = { path = "../deck-harness" }
+deck-session = { path = "../deck-session" }
+deck-wake = { path = "../deck-wake" }
+serde_json.workspace = true
+tokio.workspace = true

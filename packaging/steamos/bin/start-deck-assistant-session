@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export DECK_ASSISTANT_SESSION=1
+export XDG_CURRENT_DESKTOP=deck-assistant
+export XDG_SESSION_TYPE=wayland
+
+systemctl --user import-environment \
+    DECK_ASSISTANT_SESSION \
+    XDG_CURRENT_DESKTOP \
+    XDG_SESSION_TYPE \
+    XDG_RUNTIME_DIR \
+    PATH
+
+exec systemctl --user --wait start deck-assistant-session.target
