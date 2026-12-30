@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+use std::path::{Path as FsPath, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
@@ -13,7 +15,7 @@ use deck_core::{AssistantState, StateEvent, TimerStatus, UiSnapshot};
 use deck_harness::HarnessEvent;
 use deck_session::{detect_current_session, execute_switch_plan, plan_switch, SessionMode};
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 
@@ -43,6 +45,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/smarthome/action", post(post_smarthome_action))
         .route("/api/session/switch", post(post_session_switch))
         .route("/api/config/home-assistant", post(post_ha_config))
+        .route("/api/wake/samples", get(get_wake_samples))
+        .route("/api/wake/record", post(post_wake_record))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -625,6 +629,318 @@ async fn post_ha_config(
     (StatusCode::OK, Json(json!({ "ok": true, "snapshot": snap })))
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct WakeSampleEntry {
+    name: String,
+    label: String,
+    path: String,
+    size_bytes: u64,
+    modified_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct WakeSamplesSummary {
+    dir: String,
+    total: usize,
+    wake_count: usize,
+    neg_count: usize,
+    recent: Vec<WakeSampleEntry>,
+}
+
+fn wake_samples_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join("wake-samples")
+}
+
+fn sanitize_slug(input: &str) -> String {
+    let mut out = String::new();
+    let mut last_underscore = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_underscore = false;
+        } else if !out.is_empty() && !last_underscore {
+            out.push('_');
+            last_underscore = true;
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn format_distance_tag(distance_m: f32) -> String {
+    if (distance_m - distance_m.round()).abs() < 0.01 {
+        format!("{:.0}m", distance_m.round())
+    } else {
+        format!("{:.1}m", distance_m)
+    }
+}
+
+fn generate_sample_filename(
+    label: &str,
+    distance_m: f32,
+    phrase: Option<&str>,
+    timestamp_ms: u128,
+) -> String {
+    let dist_tag = format_distance_tag(distance_m);
+    let phrase_slug = phrase.map(sanitize_slug).unwrap_or_default();
+    if phrase_slug.is_empty() {
+        format!("{label}_{dist_tag}_{timestamp_ms}.wav")
+    } else {
+        format!("{label}_{dist_tag}_{phrase_slug}_{timestamp_ms}.wav")
+    }
+}
+
+fn classify_sample_label(stem: &str) -> &'static str {
+    let lower = stem.to_ascii_lowercase();
+    if lower.starts_with("wake") {
+        "wake"
+    } else if lower.starts_with("neg") {
+        "neg"
+    } else {
+        "unknown"
+    }
+}
+
+fn scan_wake_samples(dir: &FsPath) -> WakeSamplesSummary {
+    let mut by_stem: BTreeMap<String, (bool, WakeSampleEntry)> = BTreeMap::new();
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            let is_wav = match ext.as_deref() {
+                Some("wav") => true,
+                Some("json") => false,
+                _ => continue,
+            };
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let meta = entry.metadata().ok();
+            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_unix = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let sample = WakeSampleEntry {
+                name: name.to_string(),
+                label: classify_sample_label(stem).to_string(),
+                path: path.to_string_lossy().into_owned(),
+                size_bytes,
+                modified_unix,
+            };
+
+            match by_stem.get(stem) {
+                Some((existing_is_wav, _)) if *existing_is_wav && !is_wav => {}
+                _ => {
+                    by_stem.insert(stem.to_string(), (is_wav, sample));
+                }
+            }
+        }
+    }
+
+    let mut all: Vec<WakeSampleEntry> = by_stem.into_values().map(|(_, e)| e).collect();
+    let total = all.len();
+    let wake_count = all.iter().filter(|e| e.label == "wake").count();
+    let neg_count = all.iter().filter(|e| e.label == "neg").count();
+
+    all.sort_by(|a, b| {
+        b.modified_unix
+            .cmp(&a.modified_unix)
+            .then_with(|| b.name.cmp(&a.name))
+    });
+    all.truncate(20);
+
+    WakeSamplesSummary {
+        dir: dir.to_string_lossy().into_owned(),
+        total,
+        wake_count,
+        neg_count,
+        recent: all,
+    }
+}
+
+fn find_deck_mic_binary() -> Option<PathBuf> {
+    let default_bin = PathBuf::from("/usr/bin/deck-mic");
+    if default_bin.is_file() {
+        return Some(default_bin);
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("deck-mic");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+async fn get_wake_samples() -> impl IntoResponse {
+    let dir = wake_samples_dir();
+    let summary = scan_wake_samples(&dir);
+    (StatusCode::OK, Json(summary))
+}
+
+#[derive(Deserialize)]
+struct WakeRecordBody {
+    label: String,
+    #[serde(default = "default_distance_m")]
+    distance_m: f32,
+    #[serde(default = "default_duration_secs")]
+    duration_secs: f32,
+    #[serde(default)]
+    phrase: Option<String>,
+}
+
+fn default_distance_m() -> f32 {
+    1.0
+}
+
+fn default_duration_secs() -> f32 {
+    3.0
+}
+
+async fn post_wake_record(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<WakeRecordBody>,
+) -> impl IntoResponse {
+    let label = body.label.trim().to_ascii_lowercase();
+    if label != "wake" && label != "neg" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "label must be 'wake' or 'neg'"
+            })),
+        );
+    }
+    if !body.distance_m.is_finite() || body.distance_m <= 0.0 || body.distance_m > 20.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "distance_m must be between 0 and 20"
+            })),
+        );
+    }
+    if !body.duration_secs.is_finite() || body.duration_secs <= 0.0 || body.duration_secs > 30.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "duration_secs must be between 0 and 30"
+            })),
+        );
+    }
+
+    let Some(deck_mic_bin) = find_deck_mic_binary() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": "deck-mic not found at /usr/bin/deck-mic or in PATH"
+            })),
+        );
+    };
+
+    let dir = wake_samples_dir();
+    if let Err(err) = tokio::fs::create_dir_all(&dir).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": format!("failed to create {}: {err}", dir.display())
+            })),
+        );
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let filename = generate_sample_filename(
+        &label,
+        body.distance_m,
+        body.phrase.as_deref(),
+        now_ms,
+    );
+    let out_path = dir.join(filename);
+    let out_str = out_path.to_string_lossy().into_owned();
+    let dist_str = format!("{:.2}", body.distance_m);
+    let dur_str = format!("{:.2}", body.duration_secs);
+
+    state.play_chime(ChimeKind::Wake);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let cmd_result = tokio::process::Command::new(&deck_mic_bin)
+        .args([
+            "record-sample",
+            "--label",
+            &label,
+            "--distance-m",
+            &dist_str,
+            "--duration-secs",
+            &dur_str,
+            "--out",
+            &out_str,
+        ])
+        .output()
+        .await;
+
+    match cmd_result {
+        Ok(output) if output.status.success() => {
+            state.play_chime(ChimeKind::Done);
+            let summary = scan_wake_samples(&dir);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "path": out_str,
+                    "wake_count": summary.wake_count,
+                    "neg_count": summary.neg_count,
+                    "total": summary.total,
+                })),
+            )
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({
+                    "ok": false,
+                    "error": format!("deck-mic exited with {}: {}", output.status, detail),
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": format!("failed to run {}: {err}", deck_mic_bin.display()),
+            })),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -869,5 +1185,94 @@ mod tests {
         let body = json_body(resp).await;
         assert_eq!(body["ok"], true);
         assert_eq!(body["target"], "gamescope");
+    }
+
+    #[test]
+    fn wake_sample_filename_generation() {
+        assert_eq!(
+            generate_sample_filename("wake", 2.0, Some("Hey Deck!"), 1700000000123),
+            "wake_2m_hey_deck_1700000000123.wav"
+        );
+        assert_eq!(
+            generate_sample_filename("neg", 1.5, None, 1700000000456),
+            "neg_1.5m_1700000000456.wav"
+        );
+        assert_eq!(
+            generate_sample_filename("wake", 3.0, Some("   "), 1700000000789),
+            "wake_3m_1700000000789.wav"
+        );
+    }
+
+    #[test]
+    fn wake_sample_directory_counting_and_dedup() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("deck-wake-samples-test-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Paired .wav + .json with same stem should count once and prefer .wav
+        std::fs::write(dir.join("wake_1m_hey_deck_1001.wav"), b"RIFF1234").unwrap();
+        std::fs::write(dir.join("wake_1m_hey_deck_1001.json"), b"{}").unwrap();
+        // Standalone wake .wav
+        std::fs::write(dir.join("wake_2m_1002.wav"), b"RIFF5678").unwrap();
+        // Standalone neg .wav and neg .json
+        std::fs::write(dir.join("neg_1m_1003.wav"), b"RIFF0000").unwrap();
+        std::fs::write(dir.join("neg_3m_1004.json"), b"{}").unwrap();
+        // Non-sample file should be ignored
+        std::fs::write(dir.join("notes.txt"), b"ignore me").unwrap();
+
+        let summary = scan_wake_samples(&dir);
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.wake_count, 2);
+        assert_eq!(summary.neg_count, 2);
+        assert_eq!(summary.recent.len(), 4);
+        assert!(summary
+            .recent
+            .iter()
+            .any(|e| e.name == "wake_1m_hey_deck_1001.wav" && e.label == "wake"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wake_endpoints_list_and_validate() {
+        let app = test_app();
+
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/wake/samples")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body = json_body(list_resp).await;
+        assert!(list_body["dir"].is_string());
+        assert!(list_body["total"].is_number());
+        assert!(list_body["wake_count"].is_number());
+        assert!(list_body["neg_count"].is_number());
+        assert!(list_body["recent"].is_array());
+
+        let bad_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/wake/record")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"label":"invalid","distance_m":1.0,"duration_secs":3.0}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_body = json_body(bad_resp).await;
+        assert_eq!(bad_body["ok"], false);
     }
 }
