@@ -111,6 +111,7 @@ pub struct WakeConfig {
     pub vad_hangover_frames: usize,
     pub watchdog_stall_secs: u64,
     pub watchdog_silent_frames: usize,
+    pub vad_sensitivity_pct: u8,
 }
 
 impl Default for WakeConfig {
@@ -124,7 +125,35 @@ impl Default for WakeConfig {
             vad_hangover_frames: 15,
             watchdog_stall_secs: 5,
             watchdog_silent_frames: 500,
+            vad_sensitivity_pct: 60,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct VadSensitivityParams {
+    pub sensitivity_pct: u8,
+    pub start_threshold: f32,
+    pub keep_threshold: f32,
+    pub speech_rms_threshold: f32,
+    pub vad_energy_db: f32,
+    pub wake_threshold: f32,
+    pub min_speech_ms: u32,
+    pub hangover_ms: u32,
+}
+
+pub fn vad_params_from_sensitivity(pct: u8) -> VadSensitivityParams {
+    let clamped = pct.min(100);
+    let s = clamped as f32 / 100.0;
+    VadSensitivityParams {
+        sensitivity_pct: clamped,
+        start_threshold: 0.85 - 0.50 * s,
+        keep_threshold: 0.45 - 0.30 * s,
+        speech_rms_threshold: 0.012 - 0.010 * s,
+        vad_energy_db: -26.0 - 22.0 * s,
+        wake_threshold: 0.20 - 0.18 * s,
+        min_speech_ms: (300.0 - 160.0 * s).round() as u32,
+        hangover_ms: (450.0 + 450.0 * s).round() as u32,
     }
 }
 
@@ -548,5 +577,62 @@ touch_file = "/run/user/1000/huahua-touch"
         assert_eq!(defaults.display.day_start_hour, 6);
         assert_eq!(defaults.display.night_start_hour, 21);
         assert_eq!(defaults.display.touch_file, None);
+    }
+
+    #[test]
+    fn vad_params_from_sensitivity_endpoints_clamping_and_monotonicity() {
+        assert_eq!(WakeConfig::default().vad_sensitivity_pct, 60);
+
+        let p0 = vad_params_from_sensitivity(0);
+        assert_eq!(p0.sensitivity_pct, 0);
+        assert!((p0.start_threshold - 0.85).abs() < 1e-6);
+        assert!((p0.keep_threshold - 0.45).abs() < 1e-6);
+        assert!((p0.speech_rms_threshold - 0.012).abs() < 1e-6);
+        assert!((p0.vad_energy_db - (-26.0)).abs() < 1e-6);
+        assert!((p0.wake_threshold - 0.20).abs() < 1e-6);
+        assert_eq!(p0.min_speech_ms, 300);
+        assert_eq!(p0.hangover_ms, 450);
+
+        let p50 = vad_params_from_sensitivity(50);
+        assert_eq!(p50.sensitivity_pct, 50);
+        assert!((p50.start_threshold - 0.60).abs() < 1e-6);
+        assert!((p50.keep_threshold - 0.30).abs() < 1e-6);
+        assert!((p50.speech_rms_threshold - 0.007).abs() < 1e-6);
+        assert!((p50.vad_energy_db - (-37.0)).abs() < 1e-6);
+        assert!((p50.wake_threshold - 0.11).abs() < 1e-6);
+        assert_eq!(p50.min_speech_ms, 220);
+        assert_eq!(p50.hangover_ms, 675);
+
+        let p100 = vad_params_from_sensitivity(100);
+        assert_eq!(p100.sensitivity_pct, 100);
+        assert!((p100.start_threshold - 0.35).abs() < 1e-6);
+        assert!((p100.keep_threshold - 0.15).abs() < 1e-6);
+        assert!((p100.speech_rms_threshold - 0.002).abs() < 1e-6);
+        assert!((p100.vad_energy_db - (-48.0)).abs() < 1e-6);
+        assert!((p100.wake_threshold - 0.02).abs() < 1e-6);
+        assert_eq!(p100.min_speech_ms, 140);
+        assert_eq!(p100.hangover_ms, 900);
+
+        assert_eq!(vad_params_from_sensitivity(150), p100);
+
+        let mut prev = p0;
+        assert!(prev.start_threshold > prev.keep_threshold);
+        for pct in 1..=100 {
+            let cur = vad_params_from_sensitivity(pct);
+            assert!(
+                cur.start_threshold > cur.keep_threshold,
+                "pct={pct}: start={} keep={}",
+                cur.start_threshold,
+                cur.keep_threshold
+            );
+            assert!(cur.start_threshold < prev.start_threshold);
+            assert!(cur.keep_threshold < prev.keep_threshold);
+            assert!(cur.speech_rms_threshold < prev.speech_rms_threshold);
+            assert!(cur.vad_energy_db < prev.vad_energy_db);
+            assert!(cur.wake_threshold < prev.wake_threshold);
+            assert!(cur.min_speech_ms < prev.min_speech_ms);
+            assert!(cur.hangover_ms > prev.hangover_ms);
+            prev = cur;
+        }
     }
 }

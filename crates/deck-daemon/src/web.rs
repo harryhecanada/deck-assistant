@@ -107,6 +107,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/voice/wake", post(post_voice_wake))
         .route("/api/voice/event", post(post_voice_event))
         .route("/api/voice/turn", post(post_voice_turn))
+        .route("/api/voice/vad", get(get_voice_vad).post(post_voice_vad))
         .route("/api/timers", post(create_timer))
         .route("/api/timers/:id/pause", post(pause_timer))
         .route("/api/timers/:id/resume", post(resume_timer))
@@ -683,6 +684,31 @@ async fn post_voice_prompt(
             })),
         ),
     }
+}
+
+#[derive(Deserialize)]
+struct VoiceVadBody {
+    sensitivity_pct: u8,
+}
+
+async fn get_voice_vad(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (sensitivity_pct, params) = state.get_vad_config().await;
+    Json(json!({
+        "sensitivity_pct": sensitivity_pct,
+        "params": params,
+    }))
+}
+
+async fn post_voice_vad(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VoiceVadBody>,
+) -> Json<Value> {
+    let (sensitivity_pct, params) = state.set_vad_sensitivity(req.sensitivity_pct).await;
+    Json(json!({
+        "ok": true,
+        "sensitivity_pct": sensitivity_pct,
+        "params": params,
+    }))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3767,5 +3793,103 @@ mod tests {
         assert_eq!(bad_voice.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn voice_vad_get_post_clamps_and_broadcasts() {
+        let cfg = AppConfig::default();
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let mut ws_rx = state.ws_tx.subscribe();
+        let app = build_router(state);
+
+        let get_default = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/voice/vad")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_default.status(), StatusCode::OK);
+        let default_body = json_body(get_default).await;
+        assert_eq!(default_body["sensitivity_pct"], 60);
+        assert_eq!(default_body["params"]["sensitivity_pct"], 60);
+
+        let post_85 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/vad")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"sensitivity_pct":85}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_85.status(), StatusCode::OK);
+        let post_85_body = json_body(post_85).await;
+        assert_eq!(post_85_body["ok"], true);
+        assert_eq!(post_85_body["sensitivity_pct"], 85);
+        assert_eq!(post_85_body["params"]["sensitivity_pct"], 85);
+
+        let ws_msg = ws_rx.try_recv().unwrap();
+        let ws_json = serde_json::to_value(&ws_msg).unwrap();
+        assert_eq!(ws_json["type"], "vad_config");
+        assert_eq!(ws_json["sensitivity_pct"], 85);
+        assert_eq!(ws_json["params"]["sensitivity_pct"], 85);
+
+        let get_85 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/voice/vad")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_85.status(), StatusCode::OK);
+        let get_85_body = json_body(get_85).await;
+        assert_eq!(get_85_body["sensitivity_pct"], 85);
+        assert_eq!(get_85_body["params"], post_85_body["params"]);
+
+        let post_150 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/vad")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"sensitivity_pct":150}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_150.status(), StatusCode::OK);
+        let post_150_body = json_body(post_150).await;
+        assert_eq!(post_150_body["ok"], true);
+        assert_eq!(post_150_body["sensitivity_pct"], 100);
+        assert_eq!(post_150_body["params"]["sensitivity_pct"], 100);
+        assert_eq!(post_150_body["params"]["min_speech_ms"], 140);
+        assert_eq!(post_150_body["params"]["hangover_ms"], 900);
+
+        let get_100 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/voice/vad")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_100.status(), StatusCode::OK);
+        let get_100_body = json_body(get_100).await;
+        assert_eq!(get_100_body["sensitivity_pct"], 100);
+        assert_eq!(get_100_body["params"]["sensitivity_pct"], 100);
     }
 }

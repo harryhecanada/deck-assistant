@@ -4,9 +4,9 @@ pub mod ipc;
 pub mod state;
 
 pub use config::{
-    AppConfig, AudioConfig, ConfigError, DisplayConfig, HarnessConfig, HarnessKind,
-    HomeAssistantConfig, IpcConfig, SessionConfig, TrainingConfig, TtsConfig, WakeConfig,
-    WakeMode, WebConfig,
+    vad_params_from_sensitivity, AppConfig, AudioConfig, ConfigError, DisplayConfig, HarnessConfig,
+    HarnessKind, HomeAssistantConfig, IpcConfig, SessionConfig, TrainingConfig, TtsConfig,
+    VadSensitivityParams, WakeConfig, WakeMode, WebConfig,
 };
 pub use domain::{
     extract_emotion_tag, is_safe_avatar_id, Alarm, AvatarInfo, AvatarLayers, AvatarManifest,

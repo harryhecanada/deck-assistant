@@ -169,6 +169,111 @@ WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 # ---------------------------------------------------------------- pure helpers
+def _round_half_up(value: float) -> int:
+    return int(math.floor(value + 0.5))
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) else None
+
+
+def vad_params_from_sensitivity(pct: float) -> dict[str, float | int]:
+    """Map sensitivity percentage (0..100) to concrete VAD/wake parameters matching Rust."""
+    num = _finite_number(pct)
+    if num is None:
+        raise ValueError(f"invalid sensitivity_pct: {pct!r}")
+    clamped = _round_half_up(max(0.0, min(100.0, num)))
+    s = clamped / 100.0
+    return {
+        "sensitivity_pct": clamped,
+        "start_threshold": 0.85 - 0.50 * s,
+        "keep_threshold": 0.45 - 0.30 * s,
+        "speech_rms_threshold": 0.012 - 0.010 * s,
+        "vad_energy_db": -26.0 - 22.0 * s,
+        "wake_threshold": 0.20 - 0.18 * s,
+        "min_speech_ms": _round_half_up(300.0 - 160.0 * s),
+        "hangover_ms": _round_half_up(450.0 + 450.0 * s),
+    }
+
+
+def _initial_vad_config() -> dict[str, float | int]:
+    raw_pct = os.environ.get("DECK_VAD_SENSITIVITY_PCT", "").strip()
+    if raw_pct:
+        try:
+            return vad_params_from_sensitivity(float(raw_pct))
+        except ValueError:
+            log.warning("[vad] ignoring invalid DECK_VAD_SENSITIVITY_PCT=%r", raw_pct)
+    base = vad_params_from_sensitivity(60)
+    base.update(
+        {
+            "start_threshold": VAD_START_THRESHOLD,
+            "keep_threshold": VAD_KEEP_THRESHOLD,
+            "speech_rms_threshold": SPEECH_RMS_THRESHOLD,
+            "min_speech_ms": _round_half_up(MIN_SPEECH_SECS * 1000.0),
+            "hangover_ms": _round_half_up(SILENCE_HANGOVER_SECS * 1000.0),
+        }
+    )
+    return base
+
+
+_VAD_CONFIG_LOCK = threading.Lock()
+_LIVE_VAD_CONFIG: dict[str, float | int] = _initial_vad_config()
+
+
+def get_live_vad_config() -> dict[str, float | int]:
+    """Return a thread-safe snapshot of the active VAD parameter dictionary."""
+    with _VAD_CONFIG_LOCK:
+        return dict(_LIVE_VAD_CONFIG)
+
+
+def _apply_vad_config_checked(payload: Any) -> tuple[dict[str, float | int], bool]:
+    if not isinstance(payload, dict):
+        return get_live_vad_config(), False
+    params_obj = payload.get("params") if isinstance(payload.get("params"), dict) else payload
+    pct_num = _finite_number(payload.get("sensitivity_pct"))
+    if pct_num is None and params_obj is not payload:
+        pct_num = _finite_number(params_obj.get("sensitivity_pct"))
+    if pct_num is None:
+        return get_live_vad_config(), False
+
+    fallback = vad_params_from_sensitivity(pct_num)
+    next_cfg: dict[str, float | int] = {"sensitivity_pct": fallback["sensitivity_pct"]}
+
+    for key in (
+        "start_threshold",
+        "keep_threshold",
+        "speech_rms_threshold",
+        "vad_energy_db",
+        "wake_threshold",
+    ):
+        val = _finite_number(params_obj.get(key))
+        next_cfg[key] = val if val is not None else fallback[key]
+
+    if float(next_cfg["speech_rms_threshold"]) <= 0.0:
+        next_cfg["speech_rms_threshold"] = fallback["speech_rms_threshold"]
+    if float(next_cfg["start_threshold"]) <= float(next_cfg["keep_threshold"]):
+        next_cfg["start_threshold"] = fallback["start_threshold"]
+        next_cfg["keep_threshold"] = fallback["keep_threshold"]
+
+    for key in ("min_speech_ms", "hangover_ms"):
+        val = _finite_number(params_obj.get(key))
+        next_cfg[key] = _round_half_up(val) if (val is not None and val > 0.0) else fallback[key]
+
+    with _VAD_CONFIG_LOCK:
+        _LIVE_VAD_CONFIG.clear()
+        _LIVE_VAD_CONFIG.update(next_cfg)
+        return dict(_LIVE_VAD_CONFIG), True
+
+
+def apply_vad_config(payload: dict[str, Any]) -> dict[str, float | int]:
+    """Validate and apply a vad_config payload to the live config, ignoring malformed inputs."""
+    cfg, _ = _apply_vad_config_checked(payload)
+    return cfg
+
+
 def select_hybrid_tier(
     prob: float,
     bias_prob: float = DUALMIC_BIAS_PROB,
@@ -959,6 +1064,19 @@ class ExternalStateWsWatcher:
                         if not isinstance(msg, dict):
                             continue
                         mtype = msg.get("type")
+                        if mtype == "vad_config":
+                            cfg, applied = _apply_vad_config_checked(msg)
+                            if applied:
+                                log.info(
+                                    "[vad] updated sensitivity=%d%% start=%.2f keep=%.2f rms=%.4f min_ms=%d hangover_ms=%d",
+                                    cfg["sensitivity_pct"],
+                                    cfg["start_threshold"],
+                                    cfg["keep_threshold"],
+                                    cfg["speech_rms_threshold"],
+                                    cfg["min_speech_ms"],
+                                    cfg["hangover_ms"],
+                                )
+                            continue
                         new_state: str | None = None
                         if mtype == "snapshot" and isinstance(msg.get("snapshot"), dict):
                             new_state = str(msg["snapshot"].get("assistant_state", "")).lower()
@@ -2084,19 +2202,21 @@ def capture_command(
     ack_ev: threading.Event | None = None,
 ) -> tuple[np.ndarray | None, float | None]:
     """Capture command via Path A hysteresis VAD while slicing raw post-AEC audio from Path B."""
+    vad_cfg = get_live_vad_config()
+    speech_rms_threshold = float(vad_cfg["speech_rms_threshold"])
     ring_cap = max(3 * SAMPLE_RATE, int((MAX_UTTERANCE_SECS + 1.0) * SAMPLE_RATE))
     path_b = PathBRingBuffer(ring_cap)
     vad = VadHysteresisStateMachine(
         sample_rate=SAMPLE_RATE,
         frame_samples=CHUNK_SAMPLES,
-        start_threshold=VAD_START_THRESHOLD,
-        keep_threshold=VAD_KEEP_THRESHOLD,
-        min_speech_ms=MIN_SPEECH_SECS * 1000.0,
-        hangover_ms=SILENCE_HANGOVER_SECS * 1000.0,
+        start_threshold=float(vad_cfg["start_threshold"]),
+        keep_threshold=float(vad_cfg["keep_threshold"]),
+        min_speech_ms=float(vad_cfg["min_speech_ms"]),
+        hangover_ms=float(vad_cfg["hangover_ms"]),
         max_utterance_s=MAX_UTTERANCE_SECS,
         pre_roll_ms=PRE_ROLL_CHUNKS * CHUNK_SECS * 1000.0,
     )
-    noise_floor = SPEECH_RMS_THRESHOLD * 0.25
+    noise_floor = speech_rms_threshold * 0.25
     t0 = time.monotonic()
     utterance_range: tuple[int, int] | None = None
     vad_end: float | None = None
@@ -2109,7 +2229,11 @@ def capture_command(
         now = time.monotonic()
         if ack_ev is not None and ack_ev.is_set():
             continue
-        prob, noise_floor = compute_path_a_score(arr, noise_floor)
+        prob, noise_floor = compute_path_a_score(
+            arr,
+            noise_floor,
+            threshold_rms=speech_rms_threshold,
+        )
         event, span = vad.step(prob, chunk_start, chunk_end)
         if event == "start":
             rms = float(np.sqrt(np.mean(arr * arr)))

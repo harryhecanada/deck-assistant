@@ -1001,5 +1001,115 @@ class TestFarfieldDualPath(unittest.TestCase):
             self.assertFalse(any(arg.startswith("--device=") for arg in cmd))
 
 
+class TestVadSensitivityConfig(unittest.TestCase):
+    def setUp(self) -> None:
+        self._saved_cfg = sw.get_live_vad_config()
+
+    def tearDown(self) -> None:
+        sw.apply_vad_config(self._saved_cfg)
+
+    def test_vad_params_from_sensitivity_matches_rust_curve_and_clamps(self) -> None:
+        p0 = sw.vad_params_from_sensitivity(0)
+        self.assertEqual(p0["sensitivity_pct"], 0)
+        self.assertAlmostEqual(float(p0["start_threshold"]), 0.85, places=6)
+        self.assertAlmostEqual(float(p0["keep_threshold"]), 0.45, places=6)
+        self.assertAlmostEqual(float(p0["speech_rms_threshold"]), 0.012, places=6)
+        self.assertAlmostEqual(float(p0["vad_energy_db"]), -26.0, places=6)
+        self.assertAlmostEqual(float(p0["wake_threshold"]), 0.20, places=6)
+        self.assertEqual(p0["min_speech_ms"], 300)
+        self.assertEqual(p0["hangover_ms"], 450)
+
+        p50 = sw.vad_params_from_sensitivity(50)
+        self.assertEqual(p50["sensitivity_pct"], 50)
+        self.assertAlmostEqual(float(p50["start_threshold"]), 0.60, places=6)
+        self.assertAlmostEqual(float(p50["keep_threshold"]), 0.30, places=6)
+        self.assertAlmostEqual(float(p50["speech_rms_threshold"]), 0.007, places=6)
+        self.assertAlmostEqual(float(p50["vad_energy_db"]), -37.0, places=6)
+        self.assertAlmostEqual(float(p50["wake_threshold"]), 0.11, places=6)
+        self.assertEqual(p50["min_speech_ms"], 220)
+        self.assertEqual(p50["hangover_ms"], 675)
+
+        p100 = sw.vad_params_from_sensitivity(100)
+        self.assertEqual(p100["sensitivity_pct"], 100)
+        self.assertAlmostEqual(float(p100["start_threshold"]), 0.35, places=6)
+        self.assertAlmostEqual(float(p100["keep_threshold"]), 0.15, places=6)
+        self.assertAlmostEqual(float(p100["speech_rms_threshold"]), 0.002, places=6)
+        self.assertAlmostEqual(float(p100["vad_energy_db"]), -48.0, places=6)
+        self.assertAlmostEqual(float(p100["wake_threshold"]), 0.02, places=6)
+        self.assertEqual(p100["min_speech_ms"], 140)
+        self.assertEqual(p100["hangover_ms"], 900)
+
+        self.assertEqual(sw.vad_params_from_sensitivity(150), p100)
+        self.assertEqual(sw.vad_params_from_sensitivity(-10), p0)
+
+    def test_apply_vad_config_updates_live_and_ignores_malformed(self) -> None:
+        msg = {
+            "type": "vad_config",
+            "sensitivity_pct": 85,
+            "params": sw.vad_params_from_sensitivity(85),
+        }
+        updated = sw.apply_vad_config(msg)
+        self.assertEqual(updated["sensitivity_pct"], 85)
+        self.assertEqual(sw.get_live_vad_config(), updated)
+
+        # Partial payload without params falls back to curve
+        partial = sw.apply_vad_config({"type": "vad_config", "sensitivity_pct": 25})
+        self.assertEqual(partial, sw.vad_params_from_sensitivity(25))
+        self.assertEqual(sw.get_live_vad_config(), partial)
+
+        # Malformed payloads leave live config untouched
+        for bad in (
+            None,
+            "bad",
+            [],
+            {},
+            {"type": "vad_config"},
+            {"sensitivity_pct": "bad"},
+            {"sensitivity_pct": True},
+            {"sensitivity_pct": float("nan")},
+        ):
+            with self.subTest(bad=bad):
+                res = sw.apply_vad_config(bad)  # type: ignore[arg-type]
+                self.assertEqual(res, partial)
+                self.assertEqual(sw.get_live_vad_config(), partial)
+
+    def test_capture_command_reads_live_vad_config_per_turn(self) -> None:
+        import itertools
+
+        class _FakeMic:
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                self._frames = iter(frames)
+
+            def read(self) -> np.ndarray | None:
+                return next(self._frames, None)
+
+        fake_events = types.SimpleNamespace(post=lambda *_a, **_kw: None)
+        # Quiet speech (0.0025 RMS) + 1.1s silence: rejected at 0% sensitivity, captured at 100%.
+        frames = [np.full(320, 0.0025, dtype=np.float32) for _ in range(15)] + [
+            np.full(320, 0.0002, dtype=np.float32) for _ in range(55)
+        ]
+
+        sw.apply_vad_config({"sensitivity_pct": 0})
+        clock_low = itertools.count(0.0, 0.02)
+        with (
+            mock.patch.object(sw, "ONSET_TIMEOUT_SECS", 0.5),
+            mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock_low)),
+        ):
+            audio_low, vad_end_low = sw.capture_command(_FakeMic(frames), fake_events)
+        self.assertIsNotNone(vad_end_low)
+        self.assertIsNotNone(audio_low)
+        assert audio_low is not None
+        self.assertEqual(audio_low.size, 0)
+
+        sw.apply_vad_config({"sensitivity_pct": 100})
+        clock_high = itertools.count(0.0, 0.02)
+        with mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock_high)):
+            audio_high, vad_end_high = sw.capture_command(_FakeMic(frames), fake_events)
+        self.assertIsNotNone(vad_end_high)
+        self.assertIsNotNone(audio_high)
+        assert audio_high is not None
+        self.assertGreater(audio_high.size, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

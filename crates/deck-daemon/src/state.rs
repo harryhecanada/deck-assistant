@@ -6,9 +6,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deck_audio_in::{ChimeKind, ChimePlayer};
 use deck_core::{
-    extract_emotion_tag, is_safe_avatar_id, Alarm, AppConfig, AssistantState, ConversationTurn,
-    DeviceState, HarnessKind, SmartDomain, SmartEntity, Timer, TimerStatus, TrainingConfig,
-    TrainingStatus, TtsConfig, UiSnapshot, API_VERSION,
+    extract_emotion_tag, is_safe_avatar_id, vad_params_from_sensitivity, Alarm, AppConfig,
+    AssistantState, ConversationTurn, DeviceState, HarnessKind, SmartDomain, SmartEntity, Timer,
+    TimerStatus, TrainingConfig, TrainingStatus, TtsConfig, UiSnapshot, VadSensitivityParams,
+    API_VERSION,
 };
 use deck_harness::AgentHarness;
 use deck_session::detect_current_session;
@@ -55,6 +56,10 @@ pub enum WsMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brightness_pct: Option<u8>,
     },
+    VadConfig {
+        sensitivity_pct: u8,
+        params: VadSensitivityParams,
+    },
 }
 
 pub struct HubState {
@@ -75,6 +80,8 @@ pub struct HubState {
     pub avatar_emotion: String,
     pub ambient_lux: Option<f32>,
     pub suggested_theme: Option<String>,
+    pub vad_sensitivity_pct: u8,
+    pub vad_params: VadSensitivityParams,
     pub next_timer_id: u64,
     pub next_turn_id: u64,
 }
@@ -202,6 +209,7 @@ impl AppState {
             .map(|id| validate_active_avatar(id, avatars_dir.as_deref()))
             .unwrap_or_else(|| "orb".into());
 
+        let vad_params = vad_params_from_sensitivity(cfg.wake.vad_sensitivity_pct);
         let hub = HubState {
             assistant_state: AssistantState::Idle,
             audio_rms_db: -60.0,
@@ -226,6 +234,8 @@ impl AppState {
             avatar_emotion: "neutral".into(),
             ambient_lux: None,
             suggested_theme: None,
+            vad_sensitivity_pct: vad_params.sensitivity_pct,
+            vad_params,
             next_timer_id: 1,
             next_turn_id: 2,
         };
@@ -449,6 +459,26 @@ impl AppState {
     pub async fn broadcast_snapshot(&self) {
         let snap = self.snapshot().await;
         let _ = self.ws_tx.send(WsMessage::Snapshot { snapshot: snap });
+    }
+
+    pub async fn get_vad_config(&self) -> (u8, VadSensitivityParams) {
+        let hub = self.hub.read().await;
+        (hub.vad_sensitivity_pct, hub.vad_params)
+    }
+
+    pub async fn set_vad_sensitivity(&self, pct: u8) -> (u8, VadSensitivityParams) {
+        let params = vad_params_from_sensitivity(pct);
+        let clamped = params.sensitivity_pct;
+        {
+            let mut hub = self.hub.write().await;
+            hub.vad_sensitivity_pct = clamped;
+            hub.vad_params = params;
+        }
+        let _ = self.ws_tx.send(WsMessage::VadConfig {
+            sensitivity_pct: clamped,
+            params,
+        });
+        (clamped, params)
     }
 
     pub async fn push_turn(&self, role: &str, text: String, source: &str) -> u64 {
