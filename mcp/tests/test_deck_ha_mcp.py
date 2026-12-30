@@ -66,6 +66,9 @@ MOCK_STATES = [
 class MockHAHandler(http.server.BaseHTTPRequestHandler):
     expected_token = "test-ha-secret-token"
     last_service_call: dict | None = None
+    get_states_calls: int = 0
+    states_override: list[dict] | None = None
+    fail_get_states: bool = False
 
     def log_message(self, format, *args):  # noqa: A002
         return
@@ -86,7 +89,16 @@ class MockHAHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(401, {"message": "unauthorized"})
             return
         if self.path == "/api/states":
-            self._send_json(200, MOCK_STATES)
+            MockHAHandler.get_states_calls += 1
+            if MockHAHandler.fail_get_states:
+                self._send_json(503, {"message": "service unavailable"})
+                return
+            payload = (
+                MockHAHandler.states_override
+                if MockHAHandler.states_override is not None
+                else MOCK_STATES
+            )
+            self._send_json(200, payload)
             return
         if self.path.startswith("/api/states/"):
             eid = self.path.split("/api/states/", 1)[1]
@@ -137,6 +149,9 @@ class TestDeckHaMcp(unittest.TestCase):
 
     def setUp(self):
         MockHAHandler.last_service_call = None
+        MockHAHandler.get_states_calls = 0
+        MockHAHandler.states_override = None
+        MockHAHandler.fail_get_states = False
 
     def test_initialize_and_tools_list(self):
         init_resp = self.mod.handle_rpc_message(
@@ -242,17 +257,102 @@ class TestDeckHaMcp(unittest.TestCase):
             },
         )
 
-        # Omitted entity_id
-        is_err, _ = self.mod.handle_tool_call(
+        # Omitted entity_id (non-turn_* homeassistant service must not fetch states)
+        MockHAHandler.get_states_calls = 0
+        is_err, res = self.mod.handle_tool_call(
             self.client,
             "ha_call_service",
             {"domain": "homeassistant", "service": "reload_core_config"},
         )
         self.assertFalse(is_err)
+        self.assertEqual(MockHAHandler.get_states_calls, 0)
+        self.assertNotIn("summary", res)
         self.assertEqual(
             MockHAHandler.last_service_call,
             {"path": "/api/services/homeassistant/reload_core_config", "body": {}},
         )
+
+    def test_call_service_light_all_returns_post_action_summary(self):
+        MockHAHandler.states_override = [
+            {"entity_id": "light.living_room", "state": "off", "attributes": {}},
+            {"entity_id": "light.bedroom", "state": "off", "attributes": {}},
+            {"entity_id": "light.hallway", "state": "on", "attributes": {}},
+            {"entity_id": "light.porch", "state": "unavailable", "attributes": {}},
+            {"entity_id": "switch.fan", "state": "on", "attributes": {}},
+        ]
+        is_err, res = self.mod.handle_tool_call(
+            self.client,
+            "ha_call_service",
+            {"domain": "light", "service": "turn_off", "entity_id": "light.all"},
+        )
+        self.assertFalse(is_err)
+        self.assertTrue(res["ok"])
+        self.assertEqual(
+            MockHAHandler.last_service_call,
+            {"path": "/api/services/light/turn_off", "body": {"entity_id": "all"}},
+        )
+        self.assertEqual(MockHAHandler.get_states_calls, 1)
+        self.assertEqual(
+            res["summary"],
+            {
+                "lights_on": 1,
+                "lights_off": 2,
+                "lights_unavailable": 1,
+                "lights_total": 4,
+            },
+        )
+        self.assertNotIn("summary_warning", res)
+
+    def test_call_service_homeassistant_turn_services_include_summary(self):
+        for svc in ("turn_on", "turn_off", "toggle"):
+            MockHAHandler.get_states_calls = 0
+            is_err, res = self.mod.handle_tool_call(
+                self.client,
+                "ha_call_service",
+                {"domain": "homeassistant", "service": svc, "entity_id": "light.living_room"},
+            )
+            self.assertFalse(is_err)
+            self.assertTrue(res["ok"])
+            self.assertEqual(MockHAHandler.get_states_calls, 1)
+            self.assertEqual(
+                res["summary"],
+                {
+                    "lights_on": 1,
+                    "lights_off": 1,
+                    "lights_unavailable": 0,
+                    "lights_total": 2,
+                },
+            )
+
+    def test_call_service_summary_failure_does_not_fail_call(self):
+        MockHAHandler.fail_get_states = True
+        is_err, res = self.mod.handle_tool_call(
+            self.client,
+            "ha_call_service",
+            {"domain": "light", "service": "turn_off", "entity_id": "light.living_room"},
+        )
+        self.assertFalse(is_err)
+        self.assertTrue(res["ok"])
+        self.assertEqual(MockHAHandler.get_states_calls, 1)
+        self.assertNotIn("summary", res)
+        self.assertIn("summary_warning", res)
+        self.assertIn("503", res["summary_warning"])
+
+    def test_call_service_non_light_skips_post_action_states(self):
+        is_err, res = self.mod.handle_tool_call(
+            self.client,
+            "ha_call_service",
+            {
+                "domain": "media_player",
+                "service": "media_pause",
+                "entity_id": "media_player.living_room",
+            },
+        )
+        self.assertFalse(is_err)
+        self.assertTrue(res["ok"])
+        self.assertEqual(MockHAHandler.get_states_calls, 0)
+        self.assertNotIn("summary", res)
+        self.assertNotIn("summary_warning", res)
 
     def test_get_weather(self):
         is_err, res = self.mod.handle_tool_call(self.client, "ha_get_weather", {})

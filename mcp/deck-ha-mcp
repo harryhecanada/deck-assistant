@@ -21,6 +21,7 @@ from typing import Any
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_INFO = {"name": "deck-home-assistant", "version": "1.0.0"}
 DEFAULT_TIMEOUT_SECS = 10.0
+SUMMARY_TIMEOUT_SECS = 3.0
 MAX_SEARCH_RESULTS = 80
 
 COMPACT_ATTR_KEYS = (
@@ -89,7 +90,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "ha_call_service",
         "description": (
             "Call a Home Assistant service (POST /api/services/{domain}/{service}). "
-            "Normalizes entity_id 'light.all' to 'all'."
+            "Normalizes entity_id 'light.all' to 'all'. For light or homeassistant "
+            "turn_on/turn_off/toggle calls, includes a post-action light summary."
         ),
         "inputSchema": {
             "type": "object",
@@ -196,6 +198,7 @@ class HomeAssistantClient:
         method: str,
         path: str,
         payload: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> Any:
         base_url, token = load_ha_credentials(self._config_path)
         url = f"{base_url}{path}"
@@ -208,9 +211,10 @@ class HomeAssistantClient:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload).encode("utf-8")
 
+        req_timeout = self._timeout if timeout is None else timeout
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as exc:
             detail = exc.reason or f"HTTP {exc.code}"
@@ -225,8 +229,8 @@ class HomeAssistantClient:
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"Home Assistant returned invalid JSON: {exc}") from exc
 
-    def get_states(self) -> list[dict[str, Any]]:
-        data = self._request("GET", "/api/states")
+    def get_states(self, timeout: float | None = None) -> list[dict[str, Any]]:
+        data = self._request("GET", "/api/states", timeout=timeout)
         if not isinstance(data, list):
             raise RuntimeError("Home Assistant /api/states returned non-list payload")
         return [item for item in data if isinstance(item, dict)]
@@ -295,6 +299,38 @@ def compact_entity(item: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+def summarize_light_states(states: list[dict[str, Any]]) -> dict[str, int]:
+    """Return compact on/off/unavailable/total counts for light.* entities."""
+    lights_on = 0
+    lights_off = 0
+    lights_unavailable = 0
+    lights_total = 0
+    for item in states:
+        eid = str(item.get("entity_id") or "")
+        if not eid.startswith("light."):
+            continue
+        lights_total += 1
+        state = str(item.get("state") or "").strip().lower()
+        if state == "on":
+            lights_on += 1
+        elif state == "off":
+            lights_off += 1
+        elif state == "unavailable":
+            lights_unavailable += 1
+    return {
+        "lights_on": lights_on,
+        "lights_off": lights_off,
+        "lights_unavailable": lights_unavailable,
+        "lights_total": lights_total,
+    }
+
+
+def _short_error(exc: Exception) -> str:
+    line = str(exc).splitlines()[0].strip() if str(exc) else ""
+    text = line or type(exc).__name__
+    return text[:200]
+
+
 def handle_tool_call(
     client: HomeAssistantClient,
     name: str,
@@ -351,13 +387,26 @@ def handle_tool_call(
             changed = []
             if isinstance(resp, list):
                 changed = [compact_entity(item) for item in resp if isinstance(item, dict)]
-            return False, {
+            result_payload: dict[str, Any] = {
                 "ok": True,
                 "domain": domain.strip(),
                 "service": service.strip(),
                 "entity_id": normalize_entity_id(entity_id),
                 "changed_states": changed[:25],
             }
+            dom_lower = domain.strip().lower()
+            svc_lower = service.strip().lower()
+            if dom_lower == "light" or (
+                dom_lower == "homeassistant" and svc_lower in ("turn_on", "turn_off", "toggle")
+            ):
+                try:
+                    states = client.get_states(
+                        timeout=min(client._timeout, SUMMARY_TIMEOUT_SECS)
+                    )
+                    result_payload["summary"] = summarize_light_states(states)
+                except Exception as exc:
+                    result_payload["summary_warning"] = _short_error(exc)
+            return False, result_payload
 
         if name == "ha_get_weather":
             for item in client.get_states():
