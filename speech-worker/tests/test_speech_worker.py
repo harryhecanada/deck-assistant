@@ -325,6 +325,56 @@ class TestQwenTtsHelpers(unittest.TestCase):
         self.assertFalse(sw.voice_list_contains({"data": [{"name": "alice"}]}, "xiaoxiao"))
         self.assertFalse(sw.voice_list_contains({}, "xiaoxiao"))
 
+    class _ChunkedResp:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = iter(chunks)
+
+        def read(self, _n: int = -1) -> bytes:
+            return next(self._chunks, b"")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class _FakeStdin:
+        def __init__(self, sink: bytearray) -> None:
+            self._sink = sink
+            self.closed = False
+
+        def write(self, data: bytes) -> int:
+            self._sink.extend(data)
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeProc:
+        def __init__(self, sink: bytearray) -> None:
+            self.stdin = TestQwenTtsHelpers._FakeStdin(sink)
+            self.terminated = False
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    def test_validate_qwen_voice_name(self) -> None:
+        self.assertEqual(sw._validate_qwen_voice_name("xiaoxiao"), "xiaoxiao")
+        self.assertEqual(sw._validate_qwen_voice_name("huahua_v2.1"), "huahua_v2.1")
+        for bad in ("../x", "a/b", "", "..", "."):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    sw._validate_qwen_voice_name(bad)
+
     def test_build_qwen_register_payload(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
@@ -340,6 +390,19 @@ class TestQwenTtsHelpers(unittest.TestCase):
             self.assertEqual(base64.b64decode(payload["spk_b64"]), spk_raw)
             self.assertEqual(base64.b64decode(payload["rvq_b64"]), rvq_raw)
 
+            with self.assertRaises(ValueError):
+                sw.build_qwen_register_payload("../evil", d)
+
+            outside = d / "outside.txt"
+            escaped_dir = d / "voices"
+            escaped_dir.mkdir()
+            outside.write_text("secret", encoding="utf-8")
+            (escaped_dir / "sym.txt").symlink_to(outside)
+            (escaped_dir / "sym.spk").write_bytes(b"s")
+            (escaped_dir / "sym.rvq").write_bytes(b"r")
+            with self.assertRaises(ValueError):
+                sw.build_qwen_register_payload("sym", escaped_dir)
+
     def test_stream_qwen_pcm_declicks_carries_odd_bytes_and_invalidates_404(self) -> None:
         sr = 24000
         pop = np.full(int(sr * 0.050), 0.35, dtype=np.float32)
@@ -348,19 +411,6 @@ class TestQwenTtsHelpers(unittest.TestCase):
         full_pcm = self._to_s16_bytes(np.concatenate([pop, valley, speech]))
 
         # Split PCM with an odd boundary to exercise odd-byte carry across 4096-byte reads.
-        class _ChunkedResp:
-            def __init__(self, chunks: list[bytes]) -> None:
-                self._chunks = iter(chunks)
-
-            def read(self, _n: int = -1) -> bytes:
-                return next(self._chunks, b"")
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_args):
-                return False
-
         part1 = full_pcm[:4095]  # odd length
         part2 = full_pcm[4095:8191]
         part3 = full_pcm[8191:]
@@ -377,10 +427,10 @@ class TestQwenTtsHelpers(unittest.TestCase):
                 url = req.full_url if hasattr(req, "full_url") else req
                 calls.append(url)
                 if url.endswith("/v1/audio/voices") and not hasattr(req, "data"):
-                    return _ChunkedResp([json.dumps({"voices": []}).encode("utf-8")])
+                    return self._ChunkedResp([json.dumps({"voices": []}).encode("utf-8")])
                 if url.endswith("/v1/audio/voices"):
-                    return _ChunkedResp([b'{"ok":true}'])
-                return _ChunkedResp([part1, part2, part3])
+                    return self._ChunkedResp([b'{"ok":true}'])
+                return self._ChunkedResp([part1, part2, part3])
 
             with (
                 mock.patch.object(sw, "TTS_QWEN_URL", "http://127.0.0.1:18935"),
@@ -409,6 +459,56 @@ class TestQwenTtsHelpers(unittest.TestCase):
                     err_ctx.exception.close()
                 self.assertNotIn(("http://127.0.0.1:18935", "xiaoxiao"), sw._QWEN_REGISTERED_VOICES)
 
+    def test_stream_qwen_pcm_short_eof_empty_and_odd_byte_warning(self) -> None:
+        sr = 24000
+        short_samples = np.full(int(sr * 0.040), 0.20, dtype=np.float32)  # < 80 ms
+        short_pcm = self._to_s16_bytes(short_samples)
+        expected_short = sw.apply_pcm_gain_s16(
+            sw.declick_leading_pcm(short_pcm, sr=sr),
+            gain=1.10,
+        )
+
+        with (
+            mock.patch.object(sw, "TTS_QWEN_URL", "http://127.0.0.1:18936"),
+            mock.patch.object(sw, "TTS_QWEN_VOICE", "xiaoxiao"),
+            mock.patch.object(sw, "TTS_QWEN_GAIN", 1.10),
+        ):
+            # 1. < 80 ms stream flushes cleanly on EOF through declick + gain.
+            with sw._QWEN_VOICE_LOCK:
+                sw._QWEN_REGISTERED_VOICES.add(("http://127.0.0.1:18936", "xiaoxiao"))
+            with mock.patch.object(
+                sw.urllib.request,
+                "urlopen",
+                return_value=self._ChunkedResp([short_pcm]),
+            ):
+                chunks = list(sw.stream_qwen_pcm("短句", threading.Event()))
+            self.assertEqual(chunks, [(expected_short, sr, "qwen")])
+
+            # 2. Empty 0-byte stream raises and invalidates cached voice.
+            with sw._QWEN_VOICE_LOCK:
+                sw._QWEN_REGISTERED_VOICES.add(("http://127.0.0.1:18936", "xiaoxiao"))
+            with mock.patch.object(
+                sw.urllib.request,
+                "urlopen",
+                return_value=self._ChunkedResp([]),
+            ):
+                with self.assertRaises(RuntimeError):
+                    list(sw.stream_qwen_pcm("空流", threading.Event()))
+            self.assertNotIn(("http://127.0.0.1:18936", "xiaoxiao"), sw._QWEN_REGISTERED_VOICES)
+
+            # 3. Trailing odd byte at EOF logs a warning and still emits even samples.
+            with sw._QWEN_VOICE_LOCK:
+                sw._QWEN_REGISTERED_VOICES.add(("http://127.0.0.1:18936", "xiaoxiao"))
+            with mock.patch.object(
+                sw.urllib.request,
+                "urlopen",
+                return_value=self._ChunkedResp([short_pcm + b"\x7f"]),
+            ):
+                with self.assertLogs(sw.log, level="WARNING") as logs:
+                    odd_chunks = list(sw.stream_qwen_pcm("奇数字节", threading.Event()))
+            self.assertEqual(odd_chunks, [(expected_short, sr, "qwen")])
+            self.assertTrue(any("odd byte" in msg for msg in logs.output))
+
     def test_load_ack_pcm_qwen_caches_and_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp)
@@ -434,6 +534,20 @@ class TestQwenTtsHelpers(unittest.TestCase):
                 self.assertEqual((pcm2, sr2), (qwen_pcm, 24000))
                 self.assertEqual(m_fetch.call_count, 1)
 
+            # Invalid voice name logs warning and falls back to local TTS without fetching.
+            with (
+                mock.patch.object(sw, "TTS_ENGINE", "qwen"),
+                mock.patch.object(sw, "TTS_QWEN_VOICE", "../evil"),
+                mock.patch.object(sw, "STATE_DIR", state_dir),
+                mock.patch.object(sw, "fetch_qwen_pcm") as m_fetch_bad,
+            ):
+                with self.assertLogs(sw.log, level="WARNING") as logs:
+                    pcm_bad, sr_bad = sw.load_ack_pcm(fake_tts)
+                self.assertEqual(sr_bad, 44100)
+                self.assertTrue(len(pcm_bad) > 0)
+                self.assertEqual(m_fetch_bad.call_count, 0)
+                self.assertTrue(any("invalid qwen voice" in msg for msg in logs.output))
+
             # Fallback to local TTS when cache missing and fetch_qwen_pcm fails.
             with tempfile.TemporaryDirectory() as tmp2:
                 with (
@@ -447,34 +561,6 @@ class TestQwenTtsHelpers(unittest.TestCase):
                     self.assertTrue(len(pcm_fb) > 0)
 
     def test_streaming_speaker_qwen_stream_and_fallback(self) -> None:
-        class _FakeStdin:
-            def __init__(self, sink: bytearray) -> None:
-                self._sink = sink
-                self.closed = False
-
-            def write(self, data: bytes) -> int:
-                self._sink.extend(data)
-                return len(data)
-
-            def flush(self) -> None:
-                pass
-
-            def close(self) -> None:
-                self.closed = True
-
-        class _FakeProc:
-            def __init__(self, sink: bytearray) -> None:
-                self.stdin = _FakeStdin(sink)
-
-            def poll(self):
-                return None
-
-            def wait(self, timeout=None):
-                return 0
-
-            def terminate(self) -> None:
-                pass
-
         with tempfile.TemporaryDirectory() as tmp:
             speak_dir = Path(tmp) / "speak"
             speak_dir.mkdir()
@@ -491,7 +577,7 @@ class TestQwenTtsHelpers(unittest.TestCase):
                 for arg in cmd:
                     if arg.startswith("--rate="):
                         rates.append(int(arg.split("=", 1)[1]))
-                return _FakeProc(written)
+                return self._FakeProc(written)
 
             def fake_stream(clean, _stop_ev):
                 if clean == "第一句":
@@ -516,6 +602,99 @@ class TestQwenTtsHelpers(unittest.TestCase):
                 self.assertFalse(th.is_alive())
                 self.assertEqual(rates, [24000, 44100])
                 self.assertIn(b"\x01\x00\x02\x00\x03\x00\x04\x00", bytes(written))
+
+    def test_streaming_speaker_midstream_error_no_fallback_and_cancel_ev_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            speak_dir = Path(tmp) / "speak"
+            speak_dir.mkdir()
+            fake_tts = types.SimpleNamespace(
+                sample_rate=44100,
+                num_speakers=1,
+                generate=lambda _txt, sid=0, speed=1.0: types.SimpleNamespace(samples=[0.2, -0.2]),
+            )
+            fake_events = types.SimpleNamespace(post=lambda *_a, **_kw: None)
+
+            # 1. Mid-stream error after chunk 0 must NOT call _synth_clause.
+            written_mid = bytearray()
+
+            def fake_stream_mid_err(_clean, _cancel_ev):
+                yield b"\x01\x00\x02\x00", 24000, "qwen"
+                raise RuntimeError("mid-stream drop")
+
+            with (
+                mock.patch.object(sw, "SPEAK_DIR", speak_dir),
+                mock.patch.object(sw, "TTS_ENGINE", "qwen"),
+                mock.patch.object(sw.subprocess, "Popen", side_effect=lambda _cmd, **_kw: self._FakeProc(written_mid)),
+                mock.patch.object(sw, "stream_qwen_pcm", side_effect=fake_stream_mid_err),
+            ):
+                speaker = sw.StreamingSpeaker(fake_tts, (b"", 44100), fake_events)
+                with mock.patch.object(speaker, "_synth_clause", wraps=speaker._synth_clause) as m_synth:
+                    cq = sw.queue.Queue()
+                    cq.put("半句")
+                    cq.put(None)
+                    th = speaker.start_stream(cq)
+                    th.join(timeout=5.0)
+                    self.assertFalse(th.is_alive())
+                    self.assertEqual(m_synth.call_count, 0)
+                    self.assertEqual(bytes(written_mid), b"\x01\x00\x02\x00")
+
+            # 2. stop() followed immediately by a second start_stream() leaves Turn 1's
+            # cancel_ev set while Turn 2's cancel_ev is unset, and stale Turn 1 unblocking
+            # never touches Turn 2's pacat or _synth_clause.
+            written_turn2 = bytearray()
+            procs: list[TestQwenTtsHelpers._FakeProc] = []
+            turn1_entered = threading.Event()
+            unblock_turn1 = threading.Event()
+            turn1_cancel_evs: list[threading.Event] = []
+            turn2_cancel_evs: list[threading.Event] = []
+
+            def fake_popen_iso(_cmd, **_kw):
+                p = self._FakeProc(written_turn2)
+                procs.append(p)
+                return p
+
+            def fake_stream_iso(clean, cancel_ev):
+                if clean == "第一轮":
+                    turn1_cancel_evs.append(cancel_ev)
+                    turn1_entered.set()
+                    unblock_turn1.wait(timeout=5.0)
+                    yield b"\x11\x11\x22\x22", 24000, "qwen"
+                    return
+                turn2_cancel_evs.append(cancel_ev)
+                yield b"\x33\x00\x44\x00", 24000, "qwen"
+
+            with (
+                mock.patch.object(sw, "SPEAK_DIR", speak_dir),
+                mock.patch.object(sw, "TTS_ENGINE", "qwen"),
+                mock.patch.object(sw.subprocess, "Popen", side_effect=fake_popen_iso),
+                mock.patch.object(sw, "stream_qwen_pcm", side_effect=fake_stream_iso),
+            ):
+                speaker = sw.StreamingSpeaker(fake_tts, (b"", 44100), fake_events)
+                with mock.patch.object(speaker, "_synth_clause", wraps=speaker._synth_clause) as m_synth:
+                    cq1 = sw.queue.Queue()
+                    cq1.put("第一轮")
+                    cq1.put(None)
+                    th1 = speaker.start_stream(cq1)
+                    self.assertTrue(turn1_entered.wait(timeout=2.0))
+
+                    speaker.stop()
+                    cq2 = sw.queue.Queue()
+                    cq2.put("第二轮")
+                    cq2.put(None)
+                    th2 = speaker.start_stream(cq2)
+                    th2.join(timeout=5.0)
+
+                    self.assertFalse(th2.is_alive())
+                    self.assertEqual(len(turn1_cancel_evs), 1)
+                    self.assertEqual(len(turn2_cancel_evs), 1)
+                    self.assertTrue(turn1_cancel_evs[0].is_set())
+                    self.assertFalse(turn2_cancel_evs[0].is_set())
+
+                    unblock_turn1.set()
+                    th1.join(timeout=5.0)
+                    self.assertFalse(th1.is_alive())
+                    self.assertEqual(m_synth.call_count, 0)
+                    self.assertEqual(bytes(written_turn2), b"\x33\x00\x44\x00")
 
 
 if __name__ == "__main__":

@@ -355,13 +355,31 @@ def voice_list_contains(payload: object, voice_name: str) -> bool:
     return False
 
 
+_QWEN_VOICE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _validate_qwen_voice_name(name: str) -> str:
+    """Validate that a Qwen voice name is a safe single path segment."""
+    if not isinstance(name, str) or name in (".", "..") or not _QWEN_VOICE_NAME_RE.fullmatch(name):
+        raise ValueError(f"invalid qwen voice name: {name!r}")
+    return name
+
+
 def build_qwen_register_payload(name: str, voice_dir: Path) -> dict[str, str]:
     """Read {name}.{txt,spk,rvq} from voice_dir into /v1/audio/voices registration JSON."""
-    ref_text = (voice_dir / f"{name}.txt").read_text(encoding="utf-8").strip()
-    spk_b64 = base64.b64encode((voice_dir / f"{name}.spk").read_bytes()).decode("ascii")
-    rvq_b64 = base64.b64encode((voice_dir / f"{name}.rvq").read_bytes()).decode("ascii")
+    safe_name = _validate_qwen_voice_name(name)
+    base_dir = voice_dir.resolve()
+    paths: dict[str, Path] = {}
+    for ext in ("txt", "spk", "rvq"):
+        resolved = (base_dir / f"{safe_name}.{ext}").resolve()
+        if not resolved.is_relative_to(base_dir):
+            raise ValueError(f"qwen voice path escapes voice_dir: {resolved}")
+        paths[ext] = resolved
+    ref_text = paths["txt"].read_text(encoding="utf-8").strip()
+    spk_b64 = base64.b64encode(paths["spk"].read_bytes()).decode("ascii")
+    rvq_b64 = base64.b64encode(paths["rvq"].read_bytes()).decode("ascii")
     return {
-        "name": name,
+        "name": safe_name,
         "ref_text": ref_text,
         "spk_b64": spk_b64,
         "rvq_b64": rvq_b64,
@@ -1061,6 +1079,8 @@ def stream_qwen_pcm(
                     if chunk:
                         emitted_any = True
                         yield chunk, TTS_QWEN_SR, "qwen"
+        if not stop_ev.is_set() and carry:
+            log.warning("[tts] qwen stream ended with trailing odd byte")
         if not stop_ev.is_set() and not head_emitted:
             if head_buf:
                 chunk = apply_pcm_gain_s16(
@@ -1096,19 +1116,25 @@ def fetch_edge_pcm(text: str, timeout: float = TTS_EDGE_TIMEOUT) -> tuple[bytes,
 
 def load_ack_pcm(tts) -> tuple[bytes, int]:
     if TTS_ENGINE == "qwen":
-        pcm_path = STATE_DIR / f"ack_zai_qwen_{TTS_QWEN_VOICE}_24k.pcm"
-        if pcm_path.exists() and pcm_path.stat().st_size > 1000:
-            log.info("[init] ack loaded from local qwen cache (%d bytes, %d Hz)", pcm_path.stat().st_size, TTS_QWEN_SR)
-            return pcm_path.read_bytes(), TTS_QWEN_SR
         try:
-            pcm, sr, _ = fetch_qwen_pcm(ACK_TEXT, timeout=15.0)
-            tmp = pcm_path.with_suffix(".pcm.part")
-            tmp.write_bytes(pcm)
-            tmp.replace(pcm_path)
-            log.info("[init] ack fetched from qwen TTS (%d bytes, %d Hz)", len(pcm), sr)
-            return pcm, sr
-        except Exception as exc:
-            log.warning("[init] ack qwen-tts fetch failed (%s); using local TTS", exc)
+            safe_voice: str | None = _validate_qwen_voice_name(TTS_QWEN_VOICE)
+        except ValueError as exc:
+            log.warning("[init] invalid qwen voice %r (%s); using local TTS", TTS_QWEN_VOICE, exc)
+            safe_voice = None
+        if safe_voice is not None:
+            pcm_path = STATE_DIR / f"ack_zai_qwen_{safe_voice}_24k.pcm"
+            if pcm_path.exists() and pcm_path.stat().st_size > 1000:
+                log.info("[init] ack loaded from local qwen cache (%d bytes, %d Hz)", pcm_path.stat().st_size, TTS_QWEN_SR)
+                return pcm_path.read_bytes(), TTS_QWEN_SR
+            try:
+                pcm, sr, _ = fetch_qwen_pcm(ACK_TEXT, timeout=TTS_QWEN_TIMEOUT)
+                tmp = pcm_path.with_suffix(".pcm.part")
+                tmp.write_bytes(pcm)
+                tmp.replace(pcm_path)
+                log.info("[init] ack fetched from qwen TTS (%d bytes, %d Hz)", len(pcm), sr)
+                return pcm, sr
+            except Exception as exc:
+                log.warning("[init] ack qwen-tts fetch failed (%s); using local TTS", exc)
     if TTS_ENGINE == "edge":
         pcm_path = STATE_DIR / "ack_zai_xiaoxiao_24k.pcm"
         if pcm_path.exists() and pcm_path.stat().st_size > 1000:
@@ -1151,6 +1177,7 @@ class StreamingSpeaker:
         self._events = events
         self.proc: subprocess.Popen | None = None
         self.stop_ev = threading.Event()
+        self._cancel_ev: threading.Event | None = None
         self.speaking_ev = threading.Event()
         self.ack_ev = threading.Event()
         self.first_audio_ts: float | None = None
@@ -1158,23 +1185,30 @@ class StreamingSpeaker:
         self._lock = threading.Lock()
         self._flag = SPEAK_DIR / f"sidecar-{os.getpid()}"
 
-    def _open_pacat(self, sr: int) -> subprocess.Popen | None:
+    def _open_pacat(self, sr: int, cancel_ev: threading.Event | None = None) -> subprocess.Popen | None:
+        ev = cancel_ev if cancel_ev is not None else self.stop_ev
         with self._lock:
-            if self.stop_ev.is_set():
+            if ev.is_set():
                 return None
             p = subprocess.Popen(_pacat_cmd(sr), stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
             self.proc = p
             return p
 
-    def _close_pacat(self, p: subprocess.Popen | None, drain: bool) -> None:
+    def _close_pacat(
+        self,
+        p: subprocess.Popen | None,
+        drain: bool,
+        cancel_ev: threading.Event | None = None,
+    ) -> None:
         if p is None:
             return
+        ev = cancel_ev if cancel_ev is not None else self.stop_ev
         try:
             if p.stdin and not p.stdin.closed:
                 p.stdin.close()
         except Exception:
             pass
-        if drain and not self.stop_ev.is_set():
+        if drain and not ev.is_set():
             try:
                 p.wait(timeout=45)
             except Exception:
@@ -1222,8 +1256,10 @@ class StreamingSpeaker:
         threading.Thread(target=_run, daemon=True).start()
 
     def stop(self) -> None:
-        self.stop_ev.set()
         with self._lock:
+            self.stop_ev.set()
+            if self._cancel_ev is not None:
+                self._cancel_ev.set()
             if self.proc and self.proc.poll() is None:
                 try:
                     self.proc.terminate()
@@ -1233,15 +1269,23 @@ class StreamingSpeaker:
         self.speaking_ev.clear()
 
     def start_stream(self, clause_q: queue.Queue[str | None]) -> threading.Thread:
-        self.stop_ev.clear()
+        with self._lock:
+            if self._cancel_ev is not None:
+                self._cancel_ev.set()
+            cancel_ev = threading.Event()
+            self._cancel_ev = cancel_ev
+            self.stop_ev.clear()
         self.first_audio_ts = None
         self.done_ts = None
         audio_q: queue.Queue[tuple[bytes, int, str, float, str] | None] = queue.Queue(
             maxsize=8 if TTS_ENGINE == "qwen" else 2
         )
 
-        def _put_audio(item: tuple[bytes, int, str, float, str] | None) -> bool:
-            while not self.stop_ev.is_set():
+        def _put_audio(
+            item: tuple[bytes, int, str, float, str] | None,
+            cancel_ev: threading.Event,
+        ) -> bool:
+            while not cancel_ev.is_set():
                 try:
                     audio_q.put(item, timeout=0.1)
                     return True
@@ -1249,14 +1293,14 @@ class StreamingSpeaker:
                     continue
             return False
 
-        def _prefetch() -> None:
+        def _prefetch(cancel_ev: threading.Event) -> None:
             try:
-                while not self.stop_ev.is_set():
+                while not cancel_ev.is_set():
                     try:
                         clause = clause_q.get(timeout=0.1)
                     except queue.Empty:
                         continue
-                    if clause is None or self.stop_ev.is_set():
+                    if clause is None or cancel_ev.is_set():
                         break
                     clean = re.sub(r"\s+", " ", re.sub(r"[「」*#`]+", "", clause)).strip()
                     if not clean:
@@ -1265,55 +1309,57 @@ class StreamingSpeaker:
                     if TTS_ENGINE == "qwen":
                         emitted = False
                         try:
-                            for pcm, sr, src in stream_qwen_pcm(clean, self.stop_ev):
-                                if self.stop_ev.is_set():
+                            for pcm, sr, src in stream_qwen_pcm(clean, cancel_ev):
+                                if cancel_ev.is_set():
                                     return
                                 if not pcm:
                                     continue
                                 synth_ms = (time.monotonic() - t0) * 1000.0 if not emitted else 0.0
                                 emitted = True
-                                if not _put_audio((pcm, sr, clean, synth_ms, src)):
+                                if not _put_audio((pcm, sr, clean, synth_ms, src), cancel_ev):
                                     return
                         except Exception as exc:
-                            if not self.stop_ev.is_set():
+                            if not cancel_ev.is_set():
                                 if not emitted:
                                     log.warning("[tts] qwen fallback -> local: %s", exc)
                                     pcm, sr, src = self._synth_clause(clean)
                                     synth_ms = (time.monotonic() - t0) * 1000.0
-                                    if not self.stop_ev.is_set() and pcm:
-                                        if not _put_audio((pcm, sr, clean, synth_ms, src)):
+                                    if not cancel_ev.is_set() and pcm:
+                                        if not _put_audio((pcm, sr, clean, synth_ms, src), cancel_ev):
                                             return
                                 else:
                                     log.warning("[tts] qwen stream interrupted: %s", exc)
                         continue
                     pcm, sr, src = self._synth_clause(clean)
                     synth_ms = (time.monotonic() - t0) * 1000.0
-                    if self.stop_ev.is_set() or not pcm:
+                    if cancel_ev.is_set() or not pcm:
                         continue
-                    if not _put_audio((pcm, sr, clean, synth_ms, src)):
+                    if not _put_audio((pcm, sr, clean, synth_ms, src), cancel_ev):
                         break
             finally:
-                _put_audio(None)
+                _put_audio(None, cancel_ev)
 
-        def _worker() -> None:
+        def _worker(cancel_ev: threading.Event) -> None:
+            if cancel_ev.is_set():
+                return
             self.speaking_ev.set()
             self._flag.write_text("1")
             self._events.post("speak_start", text="", source="tts")
-            threading.Thread(target=_prefetch, daemon=True).start()
+            threading.Thread(target=_prefetch, args=(cancel_ev,), daemon=True).start()
             p: subprocess.Popen | None = None
             p_sr: int | None = None
             try:
-                while not self.stop_ev.is_set():
+                while not cancel_ev.is_set():
                     try:
                         item = audio_q.get(timeout=0.1)
                     except queue.Empty:
                         continue
-                    if item is None or self.stop_ev.is_set():
+                    if item is None or cancel_ev.is_set():
                         break
                     pcm, sr, clean, synth_ms, src = item
                     if p is None or p_sr != sr or p.poll() is not None:
-                        self._close_pacat(p, drain=True)
-                        p = self._open_pacat(sr)
+                        self._close_pacat(p, drain=True, cancel_ev=cancel_ev)
+                        p = self._open_pacat(sr, cancel_ev=cancel_ev)
                         p_sr = sr
                         if p is None:
                             break
@@ -1329,19 +1375,22 @@ class StreamingSpeaker:
                     assert p.stdin is not None
                     p.stdin.write(pcm)
                     p.stdin.flush()
-                self._close_pacat(p, drain=True)
+                self._close_pacat(p, drain=True, cancel_ev=cancel_ev)
                 p = None
             except Exception as exc:
-                if not self.stop_ev.is_set():
+                if not cancel_ev.is_set():
                     log.warning("[tts] playback error: %s", exc)
             finally:
-                self._close_pacat(p, drain=False)
-                self._flag.unlink(missing_ok=True)
-                self.done_ts = time.monotonic()
-                self.speaking_ev.clear()
-                self._events.post("speak_end", text="", source="tts")
+                self._close_pacat(p, drain=False, cancel_ev=cancel_ev)
+                with self._lock:
+                    is_current = self._cancel_ev is cancel_ev
+                if is_current:
+                    self._flag.unlink(missing_ok=True)
+                    self.done_ts = time.monotonic()
+                    self.speaking_ev.clear()
+                    self._events.post("speak_end", text="", source="tts")
 
-        th = threading.Thread(target=_worker, daemon=True)
+        th = threading.Thread(target=_worker, args=(cancel_ev,), daemon=True)
         th.start()
         return th
 
@@ -1922,13 +1971,23 @@ def main() -> int:
         else None
     )
     asr = build_asr()
-    log.info(
-        "[init] TTS engine=%s edge_voice=%s asr_preprocess=%s api=%s",
-        TTS_ENGINE,
-        TTS_EDGE_VOICE,
-        ASR_PREPROCESS,
-        API_BASE,
-    )
+    if TTS_ENGINE == "qwen":
+        log.info(
+            "[init] TTS engine=%s qwen_url=%s qwen_voice=%s asr_preprocess=%s api=%s",
+            TTS_ENGINE,
+            TTS_QWEN_URL,
+            TTS_QWEN_VOICE,
+            ASR_PREPROCESS,
+            API_BASE,
+        )
+    else:
+        log.info(
+            "[init] TTS engine=%s edge_voice=%s asr_preprocess=%s api=%s",
+            TTS_ENGINE,
+            TTS_EDGE_VOICE,
+            ASR_PREPROCESS,
+            API_BASE,
+        )
     tts = build_tts()
     ack_pcm = load_ack_pcm(tts)
     speaker = StreamingSpeaker(tts, ack_pcm, events)
