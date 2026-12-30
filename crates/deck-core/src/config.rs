@@ -149,7 +149,7 @@ pub fn vad_params_from_sensitivity(pct: u8) -> VadSensitivityParams {
         sensitivity_pct: clamped,
         start_threshold: 0.85 - 0.50 * s,
         keep_threshold: 0.45 - 0.30 * s,
-        speech_rms_threshold: 0.012 - 0.010 * s,
+        speech_rms_threshold: 0.008 - 0.007 * s,
         vad_energy_db: -26.0 - 22.0 * s,
         wake_threshold: 0.20 - 0.18 * s,
         min_speech_ms: (300.0 - 160.0 * s).round() as u32,
@@ -838,7 +838,7 @@ touch_file = "/run/user/1000/huahua-touch"
         assert_eq!(p0.sensitivity_pct, 0);
         assert!((p0.start_threshold - 0.85).abs() < 1e-6);
         assert!((p0.keep_threshold - 0.45).abs() < 1e-6);
-        assert!((p0.speech_rms_threshold - 0.012).abs() < 1e-6);
+        assert!((p0.speech_rms_threshold - 0.008).abs() < 1e-6);
         assert!((p0.vad_energy_db - (-26.0)).abs() < 1e-6);
         assert!((p0.wake_threshold - 0.20).abs() < 1e-6);
         assert_eq!(p0.min_speech_ms, 300);
@@ -848,7 +848,7 @@ touch_file = "/run/user/1000/huahua-touch"
         assert_eq!(p50.sensitivity_pct, 50);
         assert!((p50.start_threshold - 0.60).abs() < 1e-6);
         assert!((p50.keep_threshold - 0.30).abs() < 1e-6);
-        assert!((p50.speech_rms_threshold - 0.007).abs() < 1e-6);
+        assert!((p50.speech_rms_threshold - 0.0045).abs() < 1e-6);
         assert!((p50.vad_energy_db - (-37.0)).abs() < 1e-6);
         assert!((p50.wake_threshold - 0.11).abs() < 1e-6);
         assert_eq!(p50.min_speech_ms, 220);
@@ -858,7 +858,7 @@ touch_file = "/run/user/1000/huahua-touch"
         assert_eq!(p100.sensitivity_pct, 100);
         assert!((p100.start_threshold - 0.35).abs() < 1e-6);
         assert!((p100.keep_threshold - 0.15).abs() < 1e-6);
-        assert!((p100.speech_rms_threshold - 0.002).abs() < 1e-6);
+        assert!((p100.speech_rms_threshold - 0.001).abs() < 1e-6);
         assert!((p100.vad_energy_db - (-48.0)).abs() < 1e-6);
         assert!((p100.wake_threshold - 0.02).abs() < 1e-6);
         assert_eq!(p100.min_speech_ms, 140);

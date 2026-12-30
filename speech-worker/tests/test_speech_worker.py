@@ -876,7 +876,7 @@ class TestFarfieldDualPath(unittest.TestCase):
         self.assertLess(p_amb, 0.25)
 
     def test_compute_path_a_steady_noise_does_not_pin_vad(self) -> None:
-        for noise_rms in (0.0035, 0.0045):
+        for noise_rms in (0.0020, 0.0034):
             with self.subTest(noise_rms=noise_rms):
                 vad = sw.VadHysteresisStateMachine(
                     sample_rate=16000,
@@ -1018,7 +1018,7 @@ class TestVadSensitivityConfig(unittest.TestCase):
         self.assertEqual(p0["sensitivity_pct"], 0)
         self.assertAlmostEqual(float(p0["start_threshold"]), 0.85, places=6)
         self.assertAlmostEqual(float(p0["keep_threshold"]), 0.45, places=6)
-        self.assertAlmostEqual(float(p0["speech_rms_threshold"]), 0.012, places=6)
+        self.assertAlmostEqual(float(p0["speech_rms_threshold"]), 0.008, places=6)
         self.assertAlmostEqual(float(p0["vad_energy_db"]), -26.0, places=6)
         self.assertAlmostEqual(float(p0["wake_threshold"]), 0.20, places=6)
         self.assertEqual(p0["min_speech_ms"], 300)
@@ -1028,7 +1028,7 @@ class TestVadSensitivityConfig(unittest.TestCase):
         self.assertEqual(p50["sensitivity_pct"], 50)
         self.assertAlmostEqual(float(p50["start_threshold"]), 0.60, places=6)
         self.assertAlmostEqual(float(p50["keep_threshold"]), 0.30, places=6)
-        self.assertAlmostEqual(float(p50["speech_rms_threshold"]), 0.007, places=6)
+        self.assertAlmostEqual(float(p50["speech_rms_threshold"]), 0.0045, places=6)
         self.assertAlmostEqual(float(p50["vad_energy_db"]), -37.0, places=6)
         self.assertAlmostEqual(float(p50["wake_threshold"]), 0.11, places=6)
         self.assertEqual(p50["min_speech_ms"], 220)
@@ -1038,7 +1038,7 @@ class TestVadSensitivityConfig(unittest.TestCase):
         self.assertEqual(p100["sensitivity_pct"], 100)
         self.assertAlmostEqual(float(p100["start_threshold"]), 0.35, places=6)
         self.assertAlmostEqual(float(p100["keep_threshold"]), 0.15, places=6)
-        self.assertAlmostEqual(float(p100["speech_rms_threshold"]), 0.002, places=6)
+        self.assertAlmostEqual(float(p100["speech_rms_threshold"]), 0.001, places=6)
         self.assertAlmostEqual(float(p100["vad_energy_db"]), -48.0, places=6)
         self.assertAlmostEqual(float(p100["wake_threshold"]), 0.02, places=6)
         self.assertEqual(p100["min_speech_ms"], 140)
@@ -1611,6 +1611,18 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
         self.assertEqual(sw.strip_no_reply_token("[NO_REPLY]"), "")
         self.assertEqual(sw.strip_no_reply_token("keep [NO_REPLY] inside"), "keep [NO_REPLY] inside")
         self.assertEqual(sw.strip_no_reply_token("  plain text  "), "plain text")
+
+    def test_strip_spoken_tags_skips_thinking_and_strips_emotion_and_xml(self) -> None:
+        self.assertEqual(sw.strip_spoken_tags("[thinking] internal reasoning"), "")
+        self.assertEqual(sw.strip_spoken_tags("【THINKING】 思考中"), "")
+        self.assertEqual(sw.strip_spoken_tags("[sad] Sorry about that."), "Sorry about that.")
+        self.assertEqual(sw.strip_spoken_tags("Hello [excited] world!"), "Hello world!")
+        self.assertEqual(sw.strip_spoken_tags("【happy】你好"), "你好")
+        self.assertEqual(sw.strip_spoken_tags("<think>secret</think>outer"), "outer")
+        self.assertEqual(sw.strip_spoken_tags("a <thinking>hidden</thinking> b"), "a b")
+        self.assertEqual(sw.strip_spoken_tags("[foo] keep me"), "[foo] keep me")
+        self.assertAlmostEqual(float(sw.vad_params_from_sensitivity(60)["speech_rms_threshold"]), 0.0038, places=6)
+        self.assertAlmostEqual(sw.SPEECH_RMS_THRESHOLD, 0.0038, places=6)
 
     def test_daemon_event_poster_post_and_post_control(self) -> None:
         seen: list[tuple[str, dict[str, object]]] = []
