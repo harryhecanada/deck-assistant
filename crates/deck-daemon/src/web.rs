@@ -73,6 +73,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/wake/record", post(post_wake_record))
         .route("/api/training/status", get(get_training_status))
         .route("/api/training/toggle", post(post_training_toggle))
+        .route("/api/tts", post(post_tts))
         .fallback(serve_ui_asset)
         .layer(CorsLayer::permissive())
         .with_state(state)
@@ -327,6 +328,7 @@ async fn post_voice_prompt(
     if let Some(reply) = commands::try_handle_local_command(&state, &text).await {
         state.push_turn("assistant", reply.clone(), "local").await;
         state.play_chime(ChimeKind::Done);
+        state.speak_text(reply.clone()).await;
         let snap = state.snapshot().await;
         let _ = state.ws_tx.send(WsMessage::Snapshot {
             snapshot: snap.clone(),
@@ -434,6 +436,7 @@ async fn post_voice_prompt(
                     reply: reply.clone(),
                 });
                 task_state.play_chime(ChimeKind::Done);
+                task_state.speak_text(reply.clone()).await;
                 let snap = task_state.snapshot().await;
                 let _ = task_state.ws_tx.send(WsMessage::Snapshot {
                     snapshot: snap.clone(),
@@ -1211,6 +1214,26 @@ async fn post_training_toggle(
     }
 }
 
+#[derive(Deserialize)]
+struct TtsBody {
+    text: String,
+}
+
+async fn post_tts(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<TtsBody>,
+) -> impl IntoResponse {
+    let text = body.text.trim().to_string();
+    if text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "tts text cannot be empty" })),
+        );
+    }
+    state.speak_text(text).await;
+    (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -1871,5 +1894,39 @@ mod tests {
         assert_eq!(off_body["snapshot"]["training"]["enabled"], false);
 
         let _ = std::fs::remove_dir_all(&inbox);
+    }
+
+    #[tokio::test]
+    async fn tts_endpoint_validates_text_and_returns_ok() {
+        let app = test_app();
+
+        let empty_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"   "}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::BAD_REQUEST);
+
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tts")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"hello deck"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = json_body(ok_resp).await;
+        assert_eq!(body["ok"], true);
     }
 }

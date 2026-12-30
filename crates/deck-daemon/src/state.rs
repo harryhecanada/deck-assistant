@@ -5,12 +5,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use deck_audio_in::{ChimeKind, ChimePlayer};
 use deck_core::{
     Alarm, AppConfig, AssistantState, ConversationTurn, DeviceState, HarnessKind, SmartDomain,
-    SmartEntity, Timer, TimerStatus, TrainingConfig, TrainingStatus, UiSnapshot, API_VERSION,
+    SmartEntity, Timer, TimerStatus, TrainingConfig, TrainingStatus, TtsConfig, UiSnapshot,
+    API_VERSION,
 };
 use deck_harness::AgentHarness;
 use deck_session::detect_current_session;
 use serde::Serialize;
 use serde_json::json;
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, Mutex, RwLock};
 
@@ -72,6 +74,7 @@ pub struct AppState {
     pub ui_dir: Option<String>,
     pub training_cfg: TrainingConfig,
     pub training_child: Mutex<Option<Child>>,
+    pub tts_cfg: TtsConfig,
 }
 
 impl AppState {
@@ -135,6 +138,7 @@ impl AppState {
             ui_dir,
             training_cfg: cfg.training.clone(),
             training_child: Mutex::new(None),
+            tts_cfg: cfg.tts.clone(),
         })
     }
 
@@ -361,6 +365,60 @@ impl AppState {
 
     pub fn play_chime(&self, kind: ChimeKind) {
         self.chimes.play(kind);
+    }
+
+    pub async fn speak_text(&self, text: String) {
+        if !self.hardware_enabled || text.trim().is_empty() {
+            return;
+        }
+        let Some(cmd) = self
+            .tts_cfg
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return;
+        };
+        {
+            let hub = self.hub.read().await;
+            if hub.device.speaker_muted || hub.device.dnd {
+                return;
+            }
+        }
+        let args = self.tts_cfg.args.clone();
+        tokio::spawn(async move {
+            let mut child = match Command::new(&cmd)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(command = %cmd, error = %e, "failed to spawn TTS command");
+                    return;
+                }
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                if let Err(e) = stdin.write_all(text.as_bytes()).await {
+                    tracing::warn!(command = %cmd, error = %e, "failed to write TTS text to stdin");
+                }
+                let _ = stdin.shutdown().await;
+                drop(stdin);
+            }
+            match child.wait().await {
+                Ok(status) if !status.success() => {
+                    tracing::warn!(command = %cmd, status = %status, "TTS command exited non-zero");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(command = %cmd, error = %e, "failed waiting for TTS command");
+                }
+            }
+        });
     }
 
     pub async fn tick_timers_once(&self) {

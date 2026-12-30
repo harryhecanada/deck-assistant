@@ -28,6 +28,8 @@ pub struct AppConfig {
     pub home_assistant: HomeAssistantConfig,
     #[serde(default)]
     pub training: TrainingConfig,
+    #[serde(default)]
+    pub tts: TtsConfig,
 }
 
 impl Default for AppConfig {
@@ -41,6 +43,7 @@ impl Default for AppConfig {
             web: WebConfig::default(),
             home_assistant: HomeAssistantConfig::default(),
             training: TrainingConfig::default(),
+            tts: TtsConfig::default(),
         }
     }
 }
@@ -223,6 +226,14 @@ pub struct TrainingConfig {
     #[serde(default)]
     pub args: Vec<String>,
     pub inbox_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TtsConfig {
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 #[cfg(test)]
