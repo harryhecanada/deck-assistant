@@ -879,7 +879,7 @@ async fn post_voice_event(
     }
 
     let mapped_state = match event.as_str() {
-        "wake" | "speech_start" => Some(AssistantState::Listening),
+        "wake" | "speech_start" | "barge_in" => Some(AssistantState::Listening),
         "speech_end" => Some(AssistantState::Processing),
         "speak_start" => Some(AssistantState::Speaking),
         "speak_end" | "idle" | "cancel" | "finish" => Some(AssistantState::Idle),
@@ -887,7 +887,7 @@ async fn post_voice_event(
         _ => None,
     };
 
-    let (next_state, was_ducked) = {
+    let was_ducked = {
         let mut hub = state.hub.write().await;
         if let Some(st) = mapped_state {
             hub.assistant_state = st;
@@ -901,11 +901,11 @@ async fn post_voice_event(
         if let Some(secs) = body.followup_secs {
             hub.followup_until_unix = (secs > 0).then(|| unix_now() + secs);
         }
-        (hub.assistant_state, hub.media_ducked)
+        hub.media_ducked
     };
 
     match event.as_str() {
-        "wake" | "speech_start" => {
+        "wake" | "speech_start" | "barge_in" => {
             state.stop_speaking().await;
             state.screen_power.wake().await;
             if !was_ducked {
@@ -928,6 +928,8 @@ async fn post_voice_event(
             body.interrupted_text.as_deref(),
         )
         .await;
+
+    let next_state = state.hub.read().await.assistant_state;
 
     tracing::info!(
         event = %event,
@@ -4264,8 +4266,60 @@ mod tests {
             state.continuous_voice.lock().await.last_barge_in_suspect_ts,
             Some(103.0)
         );
+        // follow_up_window_secs == 0 keeps DEFAULT_ACTIVE_WINDOW_SECS (12.0).
+        assert_eq!(state.continuous_voice.lock().await.fsm.active_window_secs, 12.0);
+        // Non-state-changing control frames must not broadcast WsMessage::FloorState.
+        assert!(ws_rx.try_recv().is_err());
 
-        // 2. playback_cursor + cancel_generation transitions speaking -> listening & truncates turn.
+        // 2a. Mismatched turn_id cursor must not truncate the active turn, and is cleared.
+        let (st, _) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "playback_cursor",
+                "timestamp": 103.1,
+                "turn_id": "turn_999",
+                "played_chars": 4,
+                "total_chars": 34,
+                "text_prefix": "Wrong"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "cancel_generation",
+                "timestamp": 103.2,
+                "reason": "barge_in",
+                "turn_id": "turn_001"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["floor_state"], "listening");
+        {
+            let hub = state.hub.read().await;
+            let last_assistant = hub
+                .conversation
+                .iter()
+                .rev()
+                .find(|t| t.role == "assistant")
+                .unwrap();
+            assert_eq!(last_assistant.text, "The living room lights are now on.");
+        }
+        assert!(state.continuous_voice.lock().await.last_cursor.is_none());
+        // Drain the speaking -> listening FloorState broadcast and return to speaking.
+        let _ = ws_rx.try_recv().unwrap();
+        {
+            let mut rt = state.continuous_voice.lock().await;
+            rt.fsm.transition(&FloorEvent::EndOfTurn, 103.22, None).unwrap();
+            rt.fsm.transition(&FloorEvent::FirstTtsChunk, 103.24, None).unwrap();
+        }
+        assert!(ws_rx.try_recv().is_err());
+
+        // 2b. playback_cursor + cancel_generation transitions speaking -> listening & truncates turn.
         let (st, body) = post_json(
             &app,
             "/api/voice/control",
@@ -4338,7 +4392,7 @@ mod tests {
             other => panic!("expected WsMessage::FloorState, got {other:?}"),
         }
 
-        // 3. reasoner_update returns "discarded" on stale epoch.
+        // 3. reasoner_update returns "discarded" on stale epoch and leaves belief state untouched.
         let (st, body) = post_json(
             &app,
             "/api/voice/control",
@@ -4356,6 +4410,12 @@ mod tests {
         assert_eq!(body["kind"], "reasoner_update");
         assert_eq!(body["decision"], "discarded");
         assert_eq!(body["floor_state"], "listening");
+        {
+            let rt = state.continuous_voice.lock().await;
+            assert!(rt.belief.ready_results.is_empty());
+            assert!(rt.belief.verified_facts.is_empty());
+        }
+        assert!(ws_rx.try_recv().is_err());
 
         // 4. reasoner_update returns "queued" in listening and speaking.
         let (st, body) = post_json(
@@ -4442,6 +4502,50 @@ mod tests {
         assert_eq!(body["floor_state"], "dormant");
         assert_eq!(body["assistant_state"], "idle");
         assert_eq!(state.hub.read().await.assistant_state, AssistantState::Idle);
+        // Drain the two expected transitions (active_window -> thinking -> dormant).
+        let _ = ws_rx.try_recv().unwrap();
+        let _ = ws_rx.try_recv().unwrap();
+
+        // 7. cancel_generation while already dormant must not truncate or broadcast.
+        let (st, _) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "playback_cursor",
+                "timestamp": 123.0,
+                "turn_id": "turn_001",
+                "played_chars": 5,
+                "total_chars": 34,
+                "text_prefix": "Stale"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, body) = post_json(
+            &app,
+            "/api/voice/control",
+            json!({
+                "kind": "cancel_generation",
+                "timestamp": 123.1,
+                "reason": "barge_in",
+                "turn_id": null
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["floor_state"], "dormant");
+        assert!(state.continuous_voice.lock().await.last_cursor.is_none());
+        assert!(ws_rx.try_recv().is_err());
+        {
+            let hub = state.hub.read().await;
+            let last_assistant = hub
+                .conversation
+                .iter()
+                .rev()
+                .find(|t| t.role == "assistant")
+                .unwrap();
+            assert_eq!(last_assistant.text, "The living room [interrupted]");
+        }
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 
@@ -4490,19 +4594,34 @@ mod tests {
             rt.fsm.transition(&FloorEvent::SpeechOnset, unix_now_f64(), None).unwrap();
             rt.fsm.transition(&FloorEvent::EndOfTurn, unix_now_f64(), None).unwrap();
             rt.fsm.transition(&FloorEvent::FirstTtsChunk, unix_now_f64(), None).unwrap();
+            rt.last_cursor = Some(deck_core::CursorSnapshot {
+                timestamp: unix_now_f64(),
+                turn_id: "turn_001".into(),
+                played_chars: 5,
+                total_chars: 10,
+                text_prefix: "Full ".into(),
+            });
+            rt.last_barge_in_suspect_ts = Some(unix_now_f64());
         }
         let (st, body) = post_json(
             &app,
             "/api/voice/event",
             json!({
                 "event": "barge_in",
-                "interrupted_text": "Full original"
+                "interrupted_text": "Full original [interrupted]"
             }),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body["ok"], true);
-        assert_eq!(state.continuous_voice.lock().await.fsm.state, FloorState::Listening);
+        assert_eq!(body["assistant_state"], "listening");
+        assert_eq!(state.hub.read().await.assistant_state, AssistantState::Listening);
+        {
+            let rt = state.continuous_voice.lock().await;
+            assert_eq!(rt.fsm.state, FloorState::Listening);
+            assert!(rt.last_cursor.is_none());
+            assert!(rt.last_barge_in_suspect_ts.is_none());
+        }
         {
             let hub = state.hub.read().await;
             let last_assistant = hub
@@ -4513,6 +4632,13 @@ mod tests {
                 .unwrap();
             assert_eq!(last_assistant.text, "Full original [interrupted]");
         }
+
+        // Error event resets FSM to dormant while keeping assistant_state = error.
+        let (st, body) = post_json(&app, "/api/voice/event", json!({ "event": "error" })).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["assistant_state"], "error");
+        assert_eq!(state.hub.read().await.assistant_state, AssistantState::Error);
+        assert_eq!(state.continuous_voice.lock().await.fsm.state, FloorState::Dormant);
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 
