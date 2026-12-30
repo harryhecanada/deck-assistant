@@ -50,6 +50,7 @@ pub fn spawn_audio_listener(state: Arc<AppState>, cfg: AppConfig) {
         );
 
         let mut frame = vec![0.0f32; spec.frame_samples];
+        let mut meter = AutoScaleMeter::new();
         let mut frame_counter = 0u64;
 
         loop {
@@ -73,7 +74,7 @@ pub fn spawn_audio_listener(state: Arc<AppState>, cfg: AppConfig) {
                     let energy: f32 = slice.iter().map(|s| s * s).sum();
                     let rms = (energy / n.max(1) as f32).sqrt().max(1e-7);
                     let rms_db = 20.0 * rms.log10();
-                    let level = ((rms_db + 75.0) / 45.0).clamp(0.0, 1.0);
+                    let level = meter.update(rms_db);
 
                     let health_str = match health {
                         StreamHealth::Healthy => "healthy",
@@ -136,4 +137,64 @@ pub fn spawn_audio_listener(state: Arc<AppState>, cfg: AppConfig) {
             }
         }
     });
+}
+
+struct AutoScaleMeter {
+    initialized: bool,
+    noise_floor_db: f32,
+    peak_db: f32,
+}
+
+impl AutoScaleMeter {
+    fn new() -> Self {
+        Self {
+            initialized: false,
+            noise_floor_db: -65.0,
+            peak_db: -40.0,
+        }
+    }
+
+    fn update(&mut self, rms_db: f32) -> f32 {
+        let clamped = rms_db.clamp(-110.0, 0.0);
+        if !self.initialized {
+            self.initialized = true;
+            self.noise_floor_db = clamped;
+            self.peak_db = clamped + 18.0;
+            return 0.05;
+        }
+        let floor_alpha = if clamped < self.noise_floor_db { 0.05 } else { 0.0015 };
+        self.noise_floor_db += floor_alpha * (clamped - self.noise_floor_db);
+
+        let peak_alpha = if clamped > self.peak_db { 0.25 } else { 0.002 };
+        self.peak_db += peak_alpha * (clamped - self.peak_db);
+
+        let ceil_db = self.peak_db.max(self.noise_floor_db + 18.0);
+        ((clamped - self.noise_floor_db) / (ceil_db - self.noise_floor_db)).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AutoScaleMeter;
+
+    #[test]
+    fn auto_scale_meter_adapts_to_quiet_and_hot_mics() {
+        let mut quiet = AutoScaleMeter::new();
+        for _ in 0..200 {
+            let _ = quiet.update(-65.0);
+        }
+        let idle = quiet.update(-65.0);
+        let speech = quiet.update(-45.0);
+        assert!(idle < 0.15, "quiet idle should be low, got {idle}");
+        assert!(speech > 0.75, "quiet mic speech should fill bar, got {speech}");
+
+        let mut hot = AutoScaleMeter::new();
+        for _ in 0..200 {
+            let _ = hot.update(-32.0);
+        }
+        let hot_idle = hot.update(-32.0);
+        let hot_speech = hot.update(-12.0);
+        assert!(hot_idle < 0.15, "hot mic idle should be low, got {hot_idle}");
+        assert!(hot_speech > 0.75, "hot mic speech should fill bar, got {hot_speech}");
+    }
 }
