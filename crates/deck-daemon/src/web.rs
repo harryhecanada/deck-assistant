@@ -623,99 +623,202 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
 }
 
 #[derive(Default)]
-struct LeadingEmotionStripper {
+struct StreamingTagFilter {
     buf: String,
-    done: bool,
-    first_emotion: Option<String>,
-    stripped_any: bool,
+    suppress_thinking: bool,
+    in_xml_think: bool,
+    trim_leading_ws: bool,
+    current_emotion: Option<String>,
+    emotion_dirty: bool,
 }
 
-impl LeadingEmotionStripper {
+impl StreamingTagFilter {
     fn emotion(&self) -> Option<&str> {
-        self.first_emotion.as_deref()
+        self.current_emotion.as_deref()
+    }
+
+    fn take_emotion_update(&mut self) -> Option<String> {
+        if self.emotion_dirty {
+            self.emotion_dirty = false;
+            self.current_emotion.clone()
+        } else {
+            None
+        }
+    }
+
+    fn reset_segment(&mut self) {
+        self.buf.clear();
+        self.suppress_thinking = false;
+        self.in_xml_think = false;
+        self.trim_leading_ws = false;
     }
 
     fn push(&mut self, chunk: &str) -> Option<String> {
-        if self.done {
-            return (!chunk.is_empty()).then(|| chunk.to_string());
+        if chunk.is_empty() {
+            return None;
         }
         self.buf.push_str(chunk);
-        self.drain_ready()
-    }
-
-    fn drain_ready(&mut self) -> Option<String> {
-        loop {
-            let trimmed = self.buf.trim_start();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let (close_ch, after_open) = if let Some(s) = trimmed.strip_prefix('[') {
-                (']', s)
-            } else if let Some(s) = trimmed.strip_prefix('【') {
-                ('】', s)
-            } else {
-                self.done = true;
-                let out = if self.stripped_any {
-                    let s = trimmed.to_string();
-                    self.buf.clear();
-                    s
-                } else {
-                    std::mem::take(&mut self.buf)
-                };
-                return Some(out);
-            };
-
-            let Some(end_idx) = after_open.find(close_ch) else {
-                if self.buf.chars().count() > 32 {
-                    self.done = true;
-                    let out = if self.stripped_any {
-                        let s = trimmed.to_string();
-                        self.buf.clear();
-                        s
-                    } else {
-                        std::mem::take(&mut self.buf)
-                    };
-                    return Some(out);
-                }
-                return None;
-            };
-
-            let tag = after_open[..end_idx].trim().to_ascii_lowercase();
-            if !ALLOWED_EMOTIONS.contains(&tag.as_str()) {
-                self.done = true;
-                let out = if self.stripped_any {
-                    let s = trimmed.to_string();
-                    self.buf.clear();
-                    s
-                } else {
-                    std::mem::take(&mut self.buf)
-                };
-                return Some(out);
-            }
-
-            if self.first_emotion.is_none() {
-                self.first_emotion = Some(tag);
-            }
-            self.stripped_any = true;
-            let remainder = after_open[end_idx + close_ch.len_utf8()..]
-                .trim_start()
-                .to_string();
-            self.buf = remainder;
-        }
+        self.drain(false)
     }
 
     fn finish(&mut self) -> Option<String> {
-        self.done = true;
-        if self.buf.trim().is_empty() {
-            self.buf.clear();
-            None
-        } else if self.stripped_any {
-            let out = self.buf.trim_start().to_string();
-            self.buf.clear();
-            Some(out)
-        } else {
-            Some(std::mem::take(&mut self.buf))
+        self.drain(true)
+    }
+
+    fn set_emotion(&mut self, tag: &str) {
+        if self.current_emotion.as_deref() != Some(tag) {
+            self.current_emotion = Some(tag.to_string());
+            self.emotion_dirty = true;
         }
+    }
+
+    fn could_be_emotion_prefix(after_open: &str) -> bool {
+        let trimmed = after_open.trim_start();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        ALLOWED_EMOTIONS.iter().any(|e| e.starts_with(&lower))
+    }
+
+    fn could_be_xml_open_prefix(s: &str) -> bool {
+        let lower = s.to_ascii_lowercase();
+        "<think".starts_with(&lower) || "<thinking".starts_with(&lower)
+    }
+
+    fn could_be_xml_close_prefix(s: &str) -> bool {
+        let lower = s.to_ascii_lowercase();
+        "</think>".starts_with(&lower) || "</thinking>".starts_with(&lower)
+    }
+
+    fn emit_text(&mut self, out: &mut String, text: &str) {
+        if self.suppress_thinking || text.is_empty() {
+            return;
+        }
+        let slice = if self.trim_leading_ws {
+            let t = text.trim_start();
+            if t.is_empty() {
+                return;
+            }
+            self.trim_leading_ws = false;
+            t
+        } else {
+            text
+        };
+        out.push_str(slice);
+    }
+
+    fn drain(&mut self, eof: bool) -> Option<String> {
+        let mut out = String::new();
+        loop {
+            if self.buf.is_empty() {
+                break;
+            }
+
+            if self.in_xml_think {
+                let Some(lt_idx) = self.buf.find('<') else {
+                    self.buf.clear();
+                    break;
+                };
+                if lt_idx > 0 {
+                    self.buf.drain(..lt_idx);
+                }
+                if let Some(gt_idx) = self.buf.find('>') {
+                    if let Some(rel_lt) = self.buf[1..gt_idx].find('<') {
+                        self.buf.drain(..=rel_lt);
+                        continue;
+                    }
+                    let tag = self.buf[1..gt_idx].trim().to_ascii_lowercase();
+                    self.buf.drain(..=gt_idx);
+                    if tag == "/think" || tag == "/thinking" {
+                        self.in_xml_think = false;
+                        self.trim_leading_ws = true;
+                    }
+                    continue;
+                }
+                if !eof && self.buf.len() <= 16 && Self::could_be_xml_close_prefix(&self.buf) {
+                    break;
+                }
+                self.buf.drain(..1);
+                continue;
+            }
+
+            if self.trim_leading_ws {
+                let ws_len = self.buf.len() - self.buf.trim_start().len();
+                if ws_len > 0 {
+                    self.buf.drain(..ws_len);
+                }
+                if self.buf.is_empty() {
+                    break;
+                }
+            }
+
+            let next_trigger = self
+                .buf
+                .char_indices()
+                .find(|(_, ch)| matches!(ch, '[' | '【' | '<'));
+
+            let Some((idx, ch)) = next_trigger else {
+                let chunk = std::mem::take(&mut self.buf);
+                self.emit_text(&mut out, &chunk);
+                break;
+            };
+
+            if idx > 0 {
+                let prefix: String = self.buf.drain(..idx).collect();
+                self.emit_text(&mut out, &prefix);
+            }
+
+            if ch == '<' {
+                if let Some(gt_idx) = self.buf.find('>') {
+                    let tag = self.buf[1..gt_idx].trim().to_ascii_lowercase();
+                    if tag == "think" || tag == "thinking" {
+                        self.buf.drain(..=gt_idx);
+                        self.in_xml_think = true;
+                        continue;
+                    }
+                    if tag == "/think" || tag == "/thinking" {
+                        self.buf.drain(..=gt_idx);
+                        continue;
+                    }
+                    let lt: String = self.buf.drain(..1).collect();
+                    self.emit_text(&mut out, &lt);
+                    continue;
+                }
+                if !eof && self.buf.len() <= 16 && Self::could_be_xml_open_prefix(&self.buf) {
+                    break;
+                }
+                let lt: String = self.buf.drain(..1).collect();
+                self.emit_text(&mut out, &lt);
+                continue;
+            }
+
+            let close_ch = if ch == '[' { ']' } else { '】' };
+            let open_len = ch.len_utf8();
+            let after_open = &self.buf[open_len..];
+            if let Some(rel_end) = after_open.find(close_ch) {
+                let tag = after_open[..rel_end].trim().to_ascii_lowercase();
+                if ALLOWED_EMOTIONS.contains(&tag.as_str()) {
+                    let total_len = open_len + rel_end + close_ch.len_utf8();
+                    self.buf.drain(..total_len);
+                    self.set_emotion(&tag);
+                    self.suppress_thinking = tag == "thinking";
+                    self.trim_leading_ws = true;
+                    continue;
+                }
+                let open: String = self.buf.drain(..open_len).collect();
+                self.emit_text(&mut out, &open);
+                continue;
+            }
+
+            if !eof && self.buf.chars().count() <= 32 && Self::could_be_emotion_prefix(after_open) {
+                break;
+            }
+            let open: String = self.buf.drain(..open_len).collect();
+            self.emit_text(&mut out, &open);
+        }
+
+        (!out.is_empty()).then_some(out)
     }
 }
 
@@ -771,7 +874,7 @@ async fn post_voice_prompt(
                 Ok(mut rx) => {
                     let mut reply = String::new();
                     let mut err_msg = None;
-                    let mut stripper = LeadingEmotionStripper::default();
+                    let mut filter = StreamingTagFilter::default();
                     let ack_delay_ms = task_state.tts_cfg.ack_delay_ms.filter(|&ms| ms > 0);
                     let mut got_first_delta = false;
                     let mut ack_played = false;
@@ -796,8 +899,10 @@ async fn post_voice_prompt(
                         };
                         match ev {
                             HarnessEvent::Delta(chunk) => {
-                                got_first_delta = true;
-                                if let Some(clean_delta) = stripper.push(&chunk) {
+                                if let Some(clean_delta) = filter.push(&chunk) {
+                                    if !clean_delta.is_empty() {
+                                        got_first_delta = true;
+                                    }
                                     reply.push_str(&clean_delta);
                                     let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
                                         turn_id,
@@ -806,6 +911,7 @@ async fn post_voice_prompt(
                                 }
                             }
                             HarnessEvent::ToolCall { name, args } => {
+                                filter.reset_segment();
                                 tracing::info!(tool = %name, args = %args, "harness tool call");
                             }
                             HarnessEvent::ApprovalRequest(req) => {
@@ -822,7 +928,7 @@ async fn post_voice_prompt(
                                 );
                             }
                             HarnessEvent::Done => {
-                                if let Some(pending) = stripper.finish() {
+                                if let Some(pending) = filter.finish() {
                                     reply.push_str(&pending);
                                     let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
                                         turn_id,
@@ -840,7 +946,7 @@ async fn post_voice_prompt(
                     if let Some(msg) = err_msg {
                         Err(msg)
                     } else {
-                        Ok((stripper.emotion().map(ToOwned::to_owned), reply))
+                        Ok((filter.emotion().map(ToOwned::to_owned), reply))
                     }
                 }
                 Err(err) => Err(err.to_string()),
@@ -1615,29 +1721,27 @@ async fn post_voice_turn(
 
             let mut reply = String::new();
             let mut err_msg = None;
-            let mut stripper = LeadingEmotionStripper::default();
+            let mut filter = StreamingTagFilter::default();
             let mut splitter = StreamingClauseSplitter::default();
             let mut emotion_sent = false;
 
             while let Some(ev) = rx_ev.recv().await {
                 match ev {
                     HarnessEvent::Delta(chunk) => {
-                        let clean_opt = stripper.push(&chunk);
-                        if !emotion_sent {
-                            if let Some(em) = stripper.emotion() {
-                                emotion_sent = true;
-                                {
-                                    let mut hub = task_state.hub.write().await;
-                                    hub.avatar_emotion = em.to_string();
-                                }
-                                if tx
-                                    .send(Ok(sse_json("emotion", json!({ "emotion": em }))))
-                                    .await
-                                    .is_err()
-                                {
-                                    cancel_feedback();
-                                    return Err("client disconnected".into());
-                                }
+                        let clean_opt = filter.push(&chunk);
+                        if let Some(em) = filter.take_emotion_update() {
+                            emotion_sent = true;
+                            {
+                                let mut hub = task_state.hub.write().await;
+                                hub.avatar_emotion = em.clone();
+                            }
+                            if tx
+                                .send(Ok(sse_json("emotion", json!({ "emotion": em }))))
+                                .await
+                                .is_err()
+                            {
+                                cancel_feedback();
+                                return Err("client disconnected".into());
                             }
                         }
                         if let Some(clean_delta) = clean_opt {
@@ -1673,6 +1777,7 @@ async fn post_voice_turn(
                         }
                     }
                     HarnessEvent::ToolCall { name, args } => {
+                        filter.reset_segment();
                         tracing::info!(tool = %name, args = %args, "voice turn tool call");
                         let _ = tx
                             .send(Ok(sse_json(
@@ -1718,7 +1823,7 @@ async fn post_voice_turn(
                     }
                     HarnessEvent::Done => {
                         cancel_feedback();
-                        if let Some(pending) = stripper.finish() {
+                        if let Some(pending) = filter.finish() {
                             reply.push_str(&pending);
                             let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
                                 turn_id,
@@ -1757,7 +1862,7 @@ async fn post_voice_turn(
             if let Some(msg) = err_msg {
                 Err(msg)
             } else {
-                Ok((stripper.emotion().map(ToOwned::to_owned), emotion_sent, reply))
+                Ok((filter.emotion().map(ToOwned::to_owned), emotion_sent, reply))
             }
         };
 
@@ -3997,30 +4102,30 @@ mod tests {
     }
 
     #[test]
-    fn leading_emotion_stripper_handles_split_and_duplicate_tags() {
-        let mut s = LeadingEmotionStripper::default();
+    fn streaming_tag_filter_handles_split_and_duplicate_tags() {
+        let mut s = StreamingTagFilter::default();
         assert_eq!(s.push("[hap"), None);
         assert_eq!(s.push("py] "), None);
         assert_eq!(s.emotion(), Some("happy"));
         assert_eq!(s.push("Hello!"), Some("Hello!".into()));
         assert_eq!(s.push(" More"), Some(" More".into()));
 
-        let mut s2 = LeadingEmotionStripper::default();
+        let mut s2 = StreamingTagFilter::default();
         assert_eq!(s2.push("【happy】 [curious] Hi!"), Some("Hi!".into()));
-        assert_eq!(s2.emotion(), Some("happy"));
+        assert_eq!(s2.emotion(), Some("curious"));
 
-        let mut s3 = LeadingEmotionStripper::default();
+        let mut s3 = StreamingTagFilter::default();
         assert_eq!(s3.push("[unknown] Keep"), Some("[unknown] Keep".into()));
         assert_eq!(s3.emotion(), None);
 
-        let mut s4 = LeadingEmotionStripper::default();
-        assert_eq!(s4.push("[incomplete"), None);
-        assert_eq!(s4.finish(), Some("[incomplete".into()));
+        let mut s4 = StreamingTagFilter::default();
+        assert_eq!(s4.push("[incomplete"), Some("[incomplete".into()));
+        assert_eq!(s4.finish(), None);
     }
 
     #[test]
-    fn leading_emotion_stripper_handles_bpe_split_tokens_and_whitespace_tail() {
-        let mut s = LeadingEmotionStripper::default();
+    fn streaming_tag_filter_handles_bpe_split_tokens_and_whitespace_tail() {
+        let mut s = StreamingTagFilter::default();
         let mut reply = String::new();
         for chunk in ["[", "happy", "]", " Hello"] {
             if let Some(clean) = s.push(chunk) {
@@ -4033,13 +4138,133 @@ mod tests {
         assert_eq!(reply, "Hello");
         assert_eq!(s.emotion(), Some("happy"));
 
-        let mut s_ws = LeadingEmotionStripper::default();
+        let mut s_ws = StreamingTagFilter::default();
         assert_eq!(s_ws.push("["), None);
         assert_eq!(s_ws.push("curious"), None);
         assert_eq!(s_ws.push("]"), None);
         assert_eq!(s_ws.push("   \n\t "), None);
         assert_eq!(s_ws.finish(), None);
         assert_eq!(s_ws.emotion(), Some("curious"));
+    }
+
+    #[test]
+    fn streaming_tag_filter_suppresses_thinking_and_xml_and_preserves_unknown() {
+        // Single [thinking] segment, reset_segment(), then [sad] final reply
+        let mut f = StreamingTagFilter::default();
+        assert_eq!(f.push("[thinking] internal reasoning"), None);
+        assert_eq!(f.take_emotion_update().as_deref(), Some("thinking"));
+        assert_eq!(f.take_emotion_update(), None);
+        f.reset_segment();
+        assert_eq!(f.push("[sad] final reply"), Some("final reply".into()));
+        assert_eq!(f.take_emotion_update().as_deref(), Some("sad"));
+        assert_eq!(f.finish(), None);
+
+        // Multiple [thinking] segments across ToolCalls followed by plain final text
+        let mut f2 = StreamingTagFilter::default();
+        assert_eq!(f2.push("[thinking] step one"), None);
+        assert_eq!(f2.take_emotion_update().as_deref(), Some("thinking"));
+        f2.reset_segment();
+        assert_eq!(f2.push("[thinking] step two"), None);
+        assert_eq!(f2.take_emotion_update(), None);
+        f2.reset_segment();
+        assert_eq!(f2.push("Plain answer."), Some("Plain answer.".into()));
+        assert_eq!(f2.finish(), None);
+
+        // Inline tag transition without ToolCall
+        let mut f3 = StreamingTagFilter::default();
+        assert_eq!(f3.push("[thinking] step 1 [happy] Done!"), Some("Done!".into()));
+        assert_eq!(f3.take_emotion_update().as_deref(), Some("happy"));
+
+        // Chunk-split tags
+        let mut f4 = StreamingTagFilter::default();
+        assert_eq!(f4.push("[thin"), None);
+        assert_eq!(f4.push("king] secret"), None);
+        assert_eq!(f4.take_emotion_update().as_deref(), Some("thinking"));
+        assert_eq!(f4.push("[sa"), None);
+        assert_eq!(f4.push("d] ok"), Some("ok".into()));
+        assert_eq!(f4.take_emotion_update().as_deref(), Some("sad"));
+
+        // Full-width thinking + sad
+        let mut f5 = StreamingTagFilter::default();
+        assert_eq!(f5.push("【thinking】secret【sad】ok"), Some("ok".into()));
+        assert_eq!(f5.emotion(), Some("sad"));
+
+        // XML <think>...</think> and chunk-split, plus <thinking>...</thinking>
+        let mut f6 = StreamingTagFilter::default();
+        assert_eq!(f6.push("<think>inner</think>outer"), Some("outer".into()));
+        assert_eq!(f6.push(" <thinking>more</thinking>end"), Some(" end".into()));
+
+        let mut f7 = StreamingTagFilter::default();
+        let mut out = String::new();
+        for chunk in ["<thi", "nk>inner</th", "ink>outer"] {
+            if let Some(s) = f7.push(chunk) {
+                out.push_str(&s);
+            }
+        }
+        if let Some(tail) = f7.finish() {
+            out.push_str(&tail);
+        }
+        assert_eq!(out, "outer");
+
+        // Unknown tags and comparisons preserved
+        let mut f8 = StreamingTagFilter::default();
+        assert_eq!(f8.push("[foo] bar"), Some("[foo] bar".into()));
+        assert_eq!(f8.push(" 2 < 3 and 4 > 1"), Some(" 2 < 3 and 4 > 1".into()));
+        assert_eq!(f8.push(" [2026-12-30] log"), Some(" [2026-12-30] log".into()));
+
+        // Mid-stream emotion tag stripped cleanly
+        let mut f9 = StreamingTagFilter::default();
+        assert_eq!(f9.push("Hello [excited] world!"), Some("Hello world!".into()));
+        assert_eq!(f9.emotion(), Some("excited"));
+
+        // Nested '<' inside <think> resyncs to the closing tag
+        let mut f10 = StreamingTagFilter::default();
+        assert_eq!(f10.push("<think>a < 5</think>outer"), Some("outer".into()));
+        assert_eq!(f10.finish(), None);
+
+        let mut f11 = StreamingTagFilter::default();
+        let mut out11 = String::new();
+        for chunk in ["<think>a ", "<", " 5</th", "ink>outer"] {
+            if let Some(s) = f11.push(chunk) {
+                out11.push_str(&s);
+            }
+        }
+        if let Some(tail) = f11.finish() {
+            out11.push_str(&tail);
+        }
+        assert_eq!(out11, "outer");
+
+        let mut f12 = StreamingTagFilter::default();
+        assert_eq!(f12.push("<think>a << 5</think>outer"), Some("outer".into()));
+        assert_eq!(f12.finish(), None);
+
+        let mut f13 = StreamingTagFilter::default();
+        assert_eq!(
+            f13.push("<think>a < /think></think>final"),
+            Some("final".into())
+        );
+        assert_eq!(f13.finish(), None);
+
+        // Case-insensitive multiline <THINK>...</THINK>
+        let mut f14 = StreamingTagFilter::default();
+        assert_eq!(
+            f14.push("<THINK>\nline1\nline2\n</THINK>done"),
+            Some("done".into())
+        );
+        assert_eq!(f14.finish(), None);
+
+        // reset_segment() clears partial buffered tag
+        let mut f15 = StreamingTagFilter::default();
+        assert_eq!(f15.push("[thin"), None);
+        f15.reset_segment();
+        assert_eq!(f15.push("hello"), Some("hello".into()));
+        assert_eq!(f15.finish(), None);
+
+        // [thinking] with no following text yields None at finish()
+        let mut f16 = StreamingTagFilter::default();
+        assert_eq!(f16.push("[thinking]"), None);
+        assert_eq!(f16.finish(), None);
+        assert_eq!(f16.emotion(), Some("thinking"));
     }
 
     #[test]
@@ -5806,6 +6031,103 @@ mod tests {
         );
         assert!(ws_saw_cleared, "expected WS VoiceFeedback cleared event");
 
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    struct ThinkingThenSadHarness;
+
+    #[async_trait::async_trait]
+    impl deck_harness::AgentHarness for ThinkingThenSadHarness {
+        async fn send_turn(
+            &self,
+            _prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, deck_harness::HarnessError> {
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(HarnessEvent::Delta("[thinking] Checking the status.".into()))
+                    .await;
+                let _ = tx
+                    .send(HarnessEvent::ToolCall {
+                        name: "lookup".into(),
+                        args: json!({ "id": 1 }),
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                let _ = tx
+                    .send(HarnessEvent::Delta("[sad] Sorry, I could not find it.".into()))
+                    .await;
+                let _ = tx.send(HarnessEvent::Done).await;
+            });
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_turn_suppresses_thinking_emits_emotion_transitions_and_keeps_feedback() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = Box::new(ThinkingThenSadHarness);
+        let mut state = AppState::new(&cfg, harness, false);
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.ui_state_path = None;
+        state_mut.voice_feedback = Arc::new(crate::voice_feedback::VoiceFeedbackRuntime::new(
+            crate::voice_feedback::VoiceFeedbackConfig {
+                enabled: true,
+                initial_delay_ms: 400,
+                backoff_multiplier: 1.0,
+                max_delay_ms: 400,
+                max_reminders: 3,
+                cue_sound_enabled: true,
+                use_local_llm: false,
+                ..crate::voice_feedback::VoiceFeedbackConfig::default()
+            },
+        ));
+        let app = build_router(Arc::clone(&state));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "text": "find my item",
+                            "source": "voice"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8(body_bytes.to_vec()).unwrap();
+
+        assert!(
+            !sse_text.contains("Checking the status"),
+            "suppressed thinking leaked into SSE: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("Sorry, I could not find it."),
+            "expected final spoken reply in SSE: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"emotion\":\"thinking\""),
+            "expected thinking emotion event in SSE: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"emotion\":\"sad\""),
+            "expected sad emotion event in SSE: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"stage\":\"waiting\""),
+            "expected waiting feedback not to be cancelled by suppressed thinking: {sse_text}"
+        );
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 

@@ -138,7 +138,7 @@ _DUALMIC_PROB_RE = re.compile(r"\bprob=([0-9]+(?:\.[0-9]+)?)")
 
 ACK_TEXT = "在"
 ACK_GUARD_SECS = 0.35
-SPEECH_RMS_THRESHOLD = 0.005
+SPEECH_RMS_THRESHOLD = 0.0038
 BARGE_IN_RMS = float(os.environ.get("DECK_BARGE_IN_RMS", "0.033"))
 BARGE_IN_CHUNKS = int(os.environ.get("DECK_BARGE_IN_CHUNKS", "12"))  # 240 ms sustained speech
 BARGE_IN_SUSPECT_CHUNKS = int(os.environ.get("DECK_BARGE_IN_SUSPECT_CHUNKS", "3"))  # ~60 ms @ 20 ms chunks
@@ -235,6 +235,36 @@ def strip_no_reply_token(text: str) -> str:
     return s
 
 
+_SPOKEN_EMOTIONS = (
+    "neutral",
+    "happy",
+    "curious",
+    "working",
+    "sad",
+    "surprised",
+    "thinking",
+    "excited",
+)
+_XML_THINK_RE = re.compile(r"<(think|thinking)\b[^>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL)
+_LEADING_THINKING_TAG_RE = re.compile(r"^\s*(?:\[\s*thinking\s*\]|【\s*thinking\s*】)", re.IGNORECASE)
+_EMOTION_TAG_RE = re.compile(
+    r"(?:\[\s*(?:" + "|".join(_SPOKEN_EMOTIONS) + r")\s*\]|【\s*(?:" + "|".join(_SPOKEN_EMOTIONS) + r")\s*】)",
+    re.IGNORECASE,
+)
+
+
+def strip_spoken_tags(text: str) -> str:
+    """Defense-in-depth TTS filter: skip [thinking] clauses and strip emotion/<think> tags."""
+    if not text:
+        return ""
+    if _LEADING_THINKING_TAG_RE.match(text):
+        return ""
+    cleaned = _XML_THINK_RE.sub("", text)
+    cleaned = _EMOTION_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned
+
+
 def vad_params_from_sensitivity(pct: float) -> dict[str, float | int]:
     """Map sensitivity percentage (0..100) to concrete VAD/wake parameters matching Rust."""
     num = _finite_number(pct)
@@ -246,7 +276,7 @@ def vad_params_from_sensitivity(pct: float) -> dict[str, float | int]:
         "sensitivity_pct": clamped,
         "start_threshold": 0.85 - 0.50 * s,
         "keep_threshold": 0.45 - 0.30 * s,
-        "speech_rms_threshold": 0.012 - 0.010 * s,
+        "speech_rms_threshold": 0.008 - 0.007 * s,
         "vad_energy_db": -26.0 - 22.0 * s,
         "wake_threshold": 0.20 - 0.18 * s,
         "min_speech_ms": _round_half_up(300.0 - 160.0 * s),
@@ -1878,7 +1908,7 @@ def stream_daemon_turn(
                     clauses_seen.append(clause)
                     if is_no_reply(clause):
                         continue
-                    tts_clause = strip_no_reply_token(clause)
+                    tts_clause = strip_spoken_tags(strip_no_reply_token(clause))
                     if tts_clause:
                         clause_q.put(tts_clause)
             elif ev == "error":
@@ -1888,7 +1918,7 @@ def stream_daemon_turn(
                 if not reply:
                     reply = ("".join(deltas) or "".join(clauses_seen)).strip()
                 if not clauses_seen and reply and not is_no_reply(reply):
-                    tts_reply = strip_no_reply_token(reply)
+                    tts_reply = strip_spoken_tags(strip_no_reply_token(reply))
                     if tts_reply:
                         clause_q.put(tts_reply)
                 return reply, first_tok_ts, None
