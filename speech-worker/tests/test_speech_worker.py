@@ -697,5 +697,243 @@ class TestQwenTtsHelpers(unittest.TestCase):
                     self.assertEqual(bytes(written_turn2), b"\x33\x00\x44\x00")
 
 
+class TestFarfieldDualPath(unittest.TestCase):
+    def test_butterworth_highpass_2nd(self) -> None:
+        empty = np.zeros(0, dtype=np.float32)
+        out_empty = sw.butterworth_highpass_2nd(empty)
+        self.assertEqual(out_empty.size, 0)
+        self.assertEqual(out_empty.dtype, np.float32)
+
+        sr = 16000
+        t = np.arange(sr, dtype=np.float32) / sr
+        low = 0.05 * np.sin(2.0 * math.pi * 30.0 * t)
+        mid = 0.05 * np.sin(2.0 * math.pi * 500.0 * t)
+        out_bypass = sw.butterworth_highpass_2nd(low, sr=sr, cutoff_hz=0.0)
+        self.assertTrue(np.array_equal(out_bypass, low))
+
+        out_low = sw.butterworth_highpass_2nd(low, sr=sr, cutoff_hz=85.0)
+        out_mid = sw.butterworth_highpass_2nd(mid, sr=sr, cutoff_hz=85.0)
+        self.assertEqual(out_low.dtype, np.float32)
+        self.assertEqual(out_mid.dtype, np.float32)
+
+        low_rms = float(np.sqrt(np.mean(out_low[sr // 4 :] ** 2)))
+        mid_rms = float(np.sqrt(np.mean(out_mid[sr // 4 :] ** 2)))
+        in_rms = float(np.sqrt(np.mean(low[sr // 4 :] ** 2)))
+        self.assertLess(low_rms / in_rms, 0.20)
+        self.assertGreater(mid_rms / in_rms, 0.97)
+
+    def test_soft_limit(self) -> None:
+        limit = 0.8913
+        knee = limit * 0.75
+        linear_pts = np.array([0.0, 0.2, -0.4, knee, -knee], dtype=np.float32)
+        out_lin = sw.soft_limit(linear_pts, limit=limit, knee_ratio=0.75)
+        self.assertEqual(out_lin.dtype, np.float32)
+        self.assertTrue(np.allclose(out_lin, linear_pts, atol=1e-6))
+
+        loud = np.array([0.8, 1.0, 2.5, -3.0, 10.0], dtype=np.float32)
+        out_loud = sw.soft_limit(loud, limit=limit, knee_ratio=0.75)
+        self.assertEqual(out_loud.dtype, np.float32)
+        self.assertTrue(np.all(np.abs(out_loud) <= limit + 1e-6))
+        self.assertGreater(float(out_loud[1]), knee)
+        self.assertGreater(float(out_loud[2]), float(out_loud[1]))
+        self.assertLess(float(out_loud[3]), -knee)
+
+    def test_normalize_utterance_rms(self) -> None:
+        sr = 16000
+        rng = np.random.default_rng(1)
+        silence = (rng.standard_normal(sr) * 0.0005).astype(np.float32)
+        out_sil = sw.normalize_utterance_rms(silence)
+        self.assertEqual(out_sil.dtype, np.float32)
+        self.assertLess(float(np.sqrt(np.mean(out_sil * out_sil))), 0.001)
+
+        t = np.arange(sr, dtype=np.float32) / sr
+        quiet = (0.02 * math.sqrt(2.0) * np.sin(2.0 * math.pi * 400.0 * t) + 0.1).astype(np.float32)
+        out_quiet = sw.normalize_utterance_rms(quiet)
+        self.assertEqual(out_quiet.dtype, np.float32)
+        target_rms = 10.0 ** (-18.0 / 20.0)
+        self.assertAlmostEqual(float(np.sqrt(np.mean(out_quiet * out_quiet))), target_rms, delta=0.01)
+
+        loud = (0.5 * np.sin(2.0 * math.pi * 400.0 * t)).astype(np.float32)
+        loud[sr // 2] = 2.0
+        out_loud = sw.normalize_utterance_rms(loud)
+        peak_limit = 10.0 ** (-1.0 / 20.0)
+        self.assertLessEqual(float(np.max(np.abs(out_loud))), peak_limit + 1e-6)
+
+    def test_path_b_ring_buffer(self) -> None:
+        rb = sw.PathBRingBuffer(capacity_samples=10)
+        c1 = np.arange(0, 6, dtype=np.float32)
+        self.assertEqual(rb.push(c1), (0, 6))
+        self.assertEqual(rb.total_samples, 6)
+        self.assertTrue(np.array_equal(rb.slice_range(1, 5), np.array([1, 2, 3, 4], dtype=np.float32)))
+
+        # Wraparound across capacity
+        c2 = np.arange(6, 13, dtype=np.float32)
+        self.assertEqual(rb.push(c2), (6, 13))
+        self.assertEqual(rb.total_samples, 13)
+        # Clipped when start_sample older than earliest available (13 - 10 = 3)
+        sliced = rb.slice_range(0, 13)
+        self.assertTrue(np.array_equal(sliced, np.arange(3, 13, dtype=np.float32)))
+        self.assertEqual(rb.slice_range(0, 2).size, 0)
+
+        # Chunk larger than capacity resets cleanly
+        c3 = np.arange(13, 28, dtype=np.float32)
+        self.assertEqual(rb.push(c3), (13, 28))
+        self.assertTrue(np.array_equal(rb.slice_range(10, 26), np.arange(18, 26, dtype=np.float32)))
+
+    def test_vad_hysteresis_state_machine(self) -> None:
+        vad = sw.VadHysteresisStateMachine(
+            sample_rate=16000,
+            frame_samples=320,
+            start_threshold=0.60,
+            keep_threshold=0.28,
+            min_speech_ms=220.0,
+            hangover_ms=650.0,
+            max_utterance_s=28.0,
+            pre_roll_ms=280.0,
+        )
+        # Idle stays idle below start_threshold (even in keep band)
+        self.assertEqual(vad.step(0.10, 0, 320), ("idle", None))
+        self.assertEqual(vad.step(0.45, 320, 640), ("idle", None))
+
+        # Short blip (< 220 ms voiced) followed by >= 650 ms silence -> "blip"
+        self.assertEqual(vad.step(0.75, 6400, 6720), ("start", None))
+        pos = 6720
+        events = []
+        for _ in range(35):  # 35 * 20 ms = 700 ms silence
+            ev, span = vad.step(0.05, pos, pos + 320)
+            events.append((ev, span))
+            pos += 320
+            if ev == "blip":
+                break
+        self.assertEqual(events[-1], ("blip", None))
+        self.assertEqual(vad.state, "idle")
+
+        # Normal utterance: onset >= 0.60, keep-alive in 0.28..0.60, then hangover -> "end" with pre-roll
+        onset_start = 16000
+        self.assertEqual(vad.step(0.80, onset_start, onset_start + 320), ("start", None))
+        pos = onset_start + 320
+        for _ in range(12):  # 240 ms soft syllables in hysteresis band
+            self.assertEqual(vad.step(0.35, pos, pos + 320), ("continue", None))
+            pos += 320
+        end_span = None
+        for _ in range(40):
+            ev, span = vad.step(0.10, pos, pos + 320)
+            pos += 320
+            if ev == "end":
+                end_span = span
+                break
+        self.assertIsNotNone(end_span)
+        assert end_span is not None
+        expected_pre_roll = int(round(280.0 * 0.001 * 16000))
+        self.assertEqual(end_span[0], onset_start - expected_pre_roll)
+        self.assertEqual(end_span[1], pos)
+        self.assertEqual(vad.state, "idle")
+
+        # Max utterance cap triggers "end"
+        vad_short = sw.VadHysteresisStateMachine(
+            sample_rate=16000,
+            frame_samples=320,
+            max_utterance_s=0.10,
+            pre_roll_ms=0.0,
+        )
+        self.assertEqual(vad_short.step(0.90, 0, 320), ("start", None))
+        ev_final = None
+        span_final = None
+        for i in range(1, 10):
+            ev_final, span_final = vad_short.step(0.90, i * 320, (i + 1) * 320)
+            if ev_final == "end":
+                break
+        self.assertEqual(ev_final, "end")
+        self.assertEqual(span_final, (0, 1600))
+
+    def test_compute_path_a_score(self) -> None:
+        silence = np.full(320, 0.0005, dtype=np.float32)
+        p_sil, floor_sil = sw.compute_path_a_score(silence, noise_floor=0.001)
+        self.assertLess(p_sil, 0.20)
+        self.assertLess(floor_sil, 0.001)
+
+        soft = np.full(320, 0.0028, dtype=np.float32)
+        p_soft, _ = sw.compute_path_a_score(soft, noise_floor=0.001)
+        self.assertGreaterEqual(p_soft, 0.28)
+        self.assertLess(p_soft, 0.60)
+
+        speech = np.full(320, 0.006, dtype=np.float32)
+        p_sp, floor_sp = sw.compute_path_a_score(speech, noise_floor=0.001)
+        self.assertGreaterEqual(p_sp, 0.60)
+        self.assertEqual(floor_sp, 0.001)
+
+    def test_encode_wav_and_multipart_transcription(self) -> None:
+        samples = np.array([0.0, 0.5, -0.5, 1.0], dtype=np.float32)
+        wav = sw.encode_wav_s16_bytes(samples, sr=16000)
+        self.assertEqual(wav[:4], b"RIFF")
+        self.assertEqual(wav[8:12], b"WAVE")
+        self.assertEqual(len(wav), 44 + len(samples) * 2)
+
+        body, ctype = sw.build_multipart_transcription(
+            wav,
+            language="zh",
+            prompt="花花，开灯",
+            response_format="json",
+            boundary="testbnd",
+        )
+        self.assertEqual(ctype, "multipart/form-data; boundary=testbnd")
+        self.assertIn(b'name="file"; filename="audio.wav"', body)
+        self.assertIn(b'name="response_format"\r\n\r\njson\r\n', body)
+        self.assertIn(b'name="language"\r\n\r\nzh\r\n', body)
+        self.assertIn("name=\"prompt\"\r\n\r\n花花，开灯\r\n".encode("utf-8"), body)
+        self.assertIn(wav, body)
+
+    def test_transcribe_utterance_qwen_and_fallback(self) -> None:
+        audio = np.full(3200, 0.1, dtype=np.float32)
+
+        class _FakeStream:
+            def __init__(self) -> None:
+                self.result = types.SimpleNamespace(text="本地识别")
+
+            def accept_waveform(self, _sr: int, _wav: np.ndarray) -> None:
+                pass
+
+        fake_asr = types.SimpleNamespace(
+            create_stream=lambda: _FakeStream(),
+            decode_stream=lambda _s: None,
+        )
+
+        class _FakeResp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def read(self) -> bytes:
+                return self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        with (
+            mock.patch.object(sw, "ASR_ENGINE", "qwen"),
+            mock.patch.object(sw.urllib.request, "urlopen", return_value=_FakeResp(b'{"text": " ok "}')),
+        ):
+            self.assertEqual(sw.transcribe_utterance(fake_asr, audio), ("ok", "qwen"))
+
+        with (
+            mock.patch.object(sw, "ASR_ENGINE", "qwen"),
+            mock.patch.object(sw.urllib.request, "urlopen", side_effect=RuntimeError("qwen down")),
+        ):
+            with self.assertLogs(sw.log, level="WARNING"):
+                self.assertEqual(sw.transcribe_utterance(fake_asr, audio), ("本地识别", "sensevoice"))
+
+    def test_pacat_cmd_playback_sink(self) -> None:
+        with mock.patch.object(sw, "PLAYBACK_SINK", "aec_speaker_ref"):
+            cmd = sw._pacat_cmd(24000)
+            self.assertIn("--device=aec_speaker_ref", cmd)
+            self.assertIn("--rate=24000", cmd)
+
+        with mock.patch.object(sw, "PLAYBACK_SINK", ""):
+            cmd = sw._pacat_cmd(16000)
+            self.assertFalse(any(arg.startswith("--device=") for arg in cmd))
+
+
 if __name__ == "__main__":
     unittest.main()

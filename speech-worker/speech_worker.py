@@ -81,6 +81,7 @@ MELO_DIR = Path.home() / ".local/share/deck-assistant/models/vits-melo-tts-zh_en
 MATCHA_DIR = Path.home() / ".local/share/deck-assistant/models/matcha-icefall-zh-baker"
 MATCHA_VOCODER = Path.home() / ".local/share/deck-assistant/models/vocos-22khz-univ.onnx"
 
+PLAYBACK_SINK = os.environ.get("DECK_PLAYBACK_SINK", "").strip()
 TTS_SID = int(os.environ.get("DECK_TTS_SID", "173"))
 TTS_ENGINE = os.environ.get("DECK_TTS_ENGINE", "local").strip().lower()
 TTS_LOCAL_MODEL = os.environ.get("DECK_TTS_LOCAL_MODEL", "auto").strip().lower()
@@ -140,18 +141,28 @@ SPEECH_RMS_THRESHOLD = 0.005
 BARGE_IN_RMS = float(os.environ.get("DECK_BARGE_IN_RMS", "0.09"))
 BARGE_IN_CHUNKS = int(os.environ.get("DECK_BARGE_IN_CHUNKS", "12"))  # 240 ms sustained speech
 ONSET_TIMEOUT_SECS = 6.5
-SILENCE_HANGOVER_SECS = 0.48
-MAX_UTTERANCE_SECS = 12.0
-MIN_SPEECH_SECS = 0.12
-PRE_ROLL_CHUNKS = 15  # 300 ms
+SILENCE_HANGOVER_SECS = float(os.environ.get("DECK_VAD_HANGOVER_SECS", "0.65"))
+MAX_UTTERANCE_SECS = float(os.environ.get("DECK_VAD_MAX_UTTERANCE_SECS", "28.0"))
+MIN_SPEECH_SECS = float(os.environ.get("DECK_VAD_MIN_SPEECH_SECS", "0.22"))
+PRE_ROLL_CHUNKS = int(os.environ.get("DECK_VAD_PRE_ROLL_CHUNKS", "14"))  # 280 ms @ 20 ms chunks
+VAD_START_THRESHOLD = float(os.environ.get("DECK_VAD_START_THRESHOLD", "0.60"))
+VAD_KEEP_THRESHOLD = float(os.environ.get("DECK_VAD_KEEP_THRESHOLD", "0.28"))
 
 ASR_PREPROCESS = _env_bool("DECK_ASR_PREPROCESS", True)
-ASR_HPF_HZ = 80.0
-ASR_TARGET_RMS = 0.05
+ASR_HPF_HZ = float(os.environ.get("DECK_ASR_HPF_HZ", "85.0"))
+ASR_TARGET_RMS = float(os.environ.get("DECK_ASR_TARGET_RMS", "0.1259"))  # -18 dBFS
 ASR_FLOOR_RMS = 0.004
 ASR_MAX_GAIN = 10.0
-ASR_PEAK_LIMIT = 0.85
+ASR_PEAK_LIMIT = float(os.environ.get("DECK_ASR_PEAK_LIMIT", "0.8913"))  # -1 dBFS
 ASR_PAD_MS = 200.0
+ASR_ENGINE = os.environ.get("DECK_ASR_ENGINE", "sensevoice").strip().lower()
+ASR_QWEN_URL = os.environ.get("DECK_ASR_QWEN_URL", "http://127.0.0.1:8936").rstrip("/")
+ASR_QWEN_LANG = os.environ.get("DECK_ASR_QWEN_LANG", "").strip()
+ASR_QWEN_PROMPT = os.environ.get(
+    "DECK_ASR_QWEN_PROMPT",
+    "花花，开灯，关灯，看看灯，天气，Home Assistant，Steam Deck，Wi-Fi，客厅，卧室，厨房",
+).strip()
+ASR_QWEN_TIMEOUT = float(os.environ.get("DECK_ASR_QWEN_TIMEOUT", "6.0"))
 
 PUNCT_ONLY = re.compile(r"^[\s\W_]*$", re.UNICODE)
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -236,6 +247,89 @@ def _highpass_1pole(x: np.ndarray, sr: int, cutoff_hz: float) -> np.ndarray:
     return y.astype(np.float32)
 
 
+def butterworth_highpass_2nd(
+    x: np.ndarray,
+    sr: int = SAMPLE_RATE,
+    cutoff_hz: float = 85.0,
+) -> np.ndarray:
+    """Apply causal 2nd-order Butterworth high-pass filter via bilinear transform."""
+    arr = np.asarray(x, dtype=np.float32)
+    n = int(arr.size)
+    if n == 0 or cutoff_hz <= 0.0 or sr <= 0 or cutoff_hz >= 0.5 * sr:
+        return arr
+    k = math.tan(math.pi * float(cutoff_hz) / float(sr))
+    k2 = k * k
+    sqrt2_k = math.sqrt(2.0) * k
+    norm = 1.0 / (1.0 + sqrt2_k + k2)
+    b0 = norm
+    b1 = -2.0 * norm
+    b2 = norm
+    a1 = 2.0 * (k2 - 1.0) * norm
+    a2 = (1.0 - sqrt2_k + k2) * norm
+    if _scipy_lfilter is not None:
+        return _scipy_lfilter([b0, b1, b2], [1.0, a1, a2], arr).astype(np.float32)
+    flat = arr.reshape(-1).astype(np.float64)
+    tail = min(max(1024, int(round(4.0 * sr / max(cutoff_hz, 1.0)))), 16384)
+    n_fft = 1 << (flat.size + tail - 1).bit_length()
+    w = 2.0 * np.pi * np.fft.rfftfreq(n_fft)
+    z_inv = np.exp(-1j * w)
+    z_inv2 = z_inv * z_inv
+    h = (b0 + b1 * z_inv + b2 * z_inv2) / (1.0 + a1 * z_inv + a2 * z_inv2)
+    y = np.fft.irfft(np.fft.rfft(flat, n=n_fft) * h, n=n_fft)[: flat.size]
+    return y.reshape(arr.shape).astype(np.float32)
+
+
+def soft_limit(
+    x: np.ndarray,
+    limit: float = 0.8913,
+    knee_ratio: float = 0.75,
+) -> np.ndarray:
+    """Leave |x| <= knee untouched and tanh-compress peaks smoothly toward limit."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    if limit <= 0.0:
+        return np.zeros_like(arr, dtype=np.float32)
+    ratio = max(0.0, min(1.0, float(knee_ratio)))
+    knee = float(limit) * ratio
+    headroom = float(limit) - knee
+    if headroom <= 1e-12:
+        return np.clip(arr, -float(limit), float(limit)).astype(np.float32)
+    x64 = arr.astype(np.float64)
+    abs_x = np.abs(x64)
+    mask = abs_x > knee
+    if not np.any(mask):
+        return arr
+    out = x64.copy()
+    excess = (abs_x[mask] - knee) / headroom
+    out[mask] = np.sign(x64[mask]) * (knee + headroom * np.tanh(excess))
+    return out.astype(np.float32)
+
+
+def normalize_utterance_rms(
+    x: np.ndarray,
+    target_dbfs: float = -18.0,
+    peak_dbfs: float = -1.0,
+    floor_dbfs: float = -50.0,
+    max_gain_db: float = 24.0,
+) -> np.ndarray:
+    """Remove DC, silence-safe scale toward target_dbfs, and soft-limit to peak_dbfs."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    dc = float(np.mean(arr, dtype=np.float64))
+    y = arr.astype(np.float64) - dc
+    rms = float(np.sqrt(np.mean(y * y, dtype=np.float64)))
+    floor_rms = 10.0 ** (float(floor_dbfs) / 20.0)
+    if rms >= floor_rms:
+        target_rms = 10.0 ** (float(target_dbfs) / 20.0)
+        max_gain = 10.0 ** (float(max_gain_db) / 20.0)
+        gain = min(target_rms / rms, max_gain)
+        y = y * gain
+    peak_limit = 10.0 ** (float(peak_dbfs) / 20.0)
+    return soft_limit(y.astype(np.float32), limit=peak_limit)
+
+
 def preprocess_for_asr(
     audio_16k: np.ndarray,
     sr: int = SAMPLE_RATE,
@@ -247,24 +341,274 @@ def preprocess_for_asr(
     peak_limit: float = ASR_PEAK_LIMIT,
     pad_ms: float = ASR_PAD_MS,
 ) -> np.ndarray:
-    """DC removal, 80 Hz 1-pole HPF, silence-safe RMS norm, peak clamp, and padding."""
+    """DC removal, 2nd-order Butterworth HPF, silence-safe RMS norm, soft limiter, and padding."""
     x = np.ascontiguousarray(np.asarray(audio_16k, dtype=np.float32).reshape(-1))
     if x.size == 0:
         return x
     dc = np.float32(np.mean(x, dtype=np.float64))
     x = x - dc
-    x = _highpass_1pole(x, sr, hp_hz)
+    x = butterworth_highpass_2nd(x, sr, hp_hz)
     rms = float(np.sqrt(np.mean(x * x, dtype=np.float64)))
     if rms >= floor_rms:
         gain = min(target_rms / rms, max_gain)
-        peak = float(np.max(np.abs(x)))
-        if peak > 0.0 and peak * gain > peak_limit:
-            gain = peak_limit / peak
         x = (x * np.float32(gain)).astype(np.float32)
+    x = soft_limit(x, limit=peak_limit)
     pad = int(round(pad_ms * 0.001 * sr))
     if pad > 0:
         x = np.pad(x, (pad, pad), mode="constant", constant_values=0.0)
     return np.ascontiguousarray(x, dtype=np.float32)
+
+
+class PathBRingBuffer:
+    """Rolling buffer of undenoised raw post-AEC float32 16 kHz audio indexed by sample offset."""
+
+    def __init__(self, capacity_samples: int = 48000) -> None:
+        cap = max(1, int(capacity_samples))
+        self._buf = np.zeros(cap, dtype=np.float32)
+        self._capacity = cap
+        self._write_pos = 0
+        self._total_samples = 0
+
+    @property
+    def total_samples(self) -> int:
+        return self._total_samples
+
+    def push(self, chunk: np.ndarray) -> tuple[int, int]:
+        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        n = int(arr.size)
+        start = self._total_samples
+        if n == 0:
+            return start, start
+        if n >= self._capacity:
+            self._buf[:] = arr[-self._capacity :]
+            self._write_pos = 0
+        else:
+            end_pos = self._write_pos + n
+            if end_pos <= self._capacity:
+                self._buf[self._write_pos : end_pos] = arr
+            else:
+                first = self._capacity - self._write_pos
+                self._buf[self._write_pos :] = arr[:first]
+                self._buf[: end_pos - self._capacity] = arr[first:]
+            self._write_pos = end_pos % self._capacity
+        self._total_samples += n
+        return start, self._total_samples
+
+    def slice_range(self, start_sample: int, end_sample: int) -> np.ndarray:
+        earliest = max(0, self._total_samples - self._capacity)
+        s = max(int(start_sample), earliest)
+        e = min(int(end_sample), self._total_samples)
+        if e <= s:
+            return np.zeros(0, dtype=np.float32)
+        count = e - s
+        offset_from_end = self._total_samples - s
+        buf_start = (self._write_pos - offset_from_end) % self._capacity
+        buf_end = buf_start + count
+        if buf_end <= self._capacity:
+            return self._buf[buf_start:buf_end].copy()
+        first = self._capacity - buf_start
+        return np.concatenate([self._buf[buf_start:], self._buf[: count - first]])
+
+
+class VadHysteresisStateMachine:
+    """Dual-threshold hysteresis VAD state machine returning Path B sample ranges."""
+
+    def __init__(
+        self,
+        sample_rate: int = 16000,
+        frame_samples: int = 320,
+        start_threshold: float = 0.60,
+        keep_threshold: float = 0.28,
+        min_speech_ms: float = 220.0,
+        hangover_ms: float = 650.0,
+        max_utterance_s: float = 28.0,
+        pre_roll_ms: float = 280.0,
+    ) -> None:
+        self.sample_rate = int(sample_rate)
+        self.frame_samples = int(frame_samples)
+        self.start_threshold = float(start_threshold)
+        self.keep_threshold = float(keep_threshold)
+        self.min_speech_samples = int(round(min_speech_ms * 0.001 * self.sample_rate))
+        self.hangover_samples = int(round(hangover_ms * 0.001 * self.sample_rate))
+        self.max_utterance_samples = int(round(max_utterance_s * self.sample_rate))
+        self.pre_roll_samples = int(round(pre_roll_ms * 0.001 * self.sample_rate))
+        self.state = "idle"
+        self.speech_start = 0
+        self.last_voice_end = 0
+        self.voiced_samples = 0
+
+    def reset(self) -> None:
+        self.state = "idle"
+        self.speech_start = 0
+        self.last_voice_end = 0
+        self.voiced_samples = 0
+
+    def step(
+        self,
+        prob: float,
+        frame_start: int,
+        frame_end: int,
+    ) -> tuple[str, tuple[int, int] | None]:
+        if self.state == "idle":
+            if prob >= self.start_threshold:
+                self.state = "active"
+                self.speech_start = max(0, frame_start - self.pre_roll_samples)
+                self.last_voice_end = frame_end
+                self.voiced_samples = max(0, frame_end - frame_start)
+                return "start", None
+            return "idle", None
+
+        if prob >= self.keep_threshold:
+            self.last_voice_end = frame_end
+            self.voiced_samples += max(0, frame_end - frame_start)
+
+        if (frame_end - self.last_voice_end) >= self.hangover_samples:
+            span = (self.speech_start, frame_end)
+            is_blip = self.voiced_samples < self.min_speech_samples
+            self.reset()
+            if is_blip:
+                return "blip", None
+            return "end", span
+
+        if (frame_end - self.speech_start) >= self.max_utterance_samples:
+            span = (self.speech_start, frame_end)
+            self.reset()
+            return "end", span
+
+        return "continue", None
+
+
+def compute_path_a_score(
+    frame: np.ndarray,
+    noise_floor: float,
+    threshold_rms: float = SPEECH_RMS_THRESHOLD,
+) -> tuple[float, float]:
+    """Compute Path A VAD probability in [0, 1] and slowly-adapting noise floor."""
+    arr = np.asarray(frame, dtype=np.float32)
+    floor = max(float(noise_floor), 1e-6)
+    if arr.size == 0:
+        return 0.0, floor
+    rms = float(np.sqrt(np.mean(arr * arr, dtype=np.float64)))
+    if rms < floor:
+        updated_floor = 0.92 * floor + 0.08 * rms
+    elif rms < 0.5 * threshold_rms:
+        updated_floor = 0.98 * floor + 0.02 * rms
+    else:
+        updated_floor = floor
+    updated_floor = max(updated_floor, 1e-6)
+    snr_score = (rms / updated_floor - 1.0) / 1.5
+    lvl_score = 0.65 * (rms / max(float(threshold_rms), 1e-6))
+    prob = max(0.0, min(1.0, snr_score, lvl_score))
+    return prob, updated_floor
+
+
+def encode_wav_s16_bytes(audio_f32: np.ndarray, sr: int = SAMPLE_RATE) -> bytes:
+    """Encode mono float32 samples into a canonical 16-bit PCM RIFF WAV byte string."""
+    arr = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
+    pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2").tobytes() if arr.size else b""
+    data_size = len(pcm)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        int(sr),
+        int(sr) * 2,
+        2,
+        16,
+        b"data",
+        data_size,
+    )
+    return header + pcm
+
+
+def build_multipart_transcription(
+    wav_bytes: bytes,
+    *,
+    language: str = "",
+    prompt: str = "",
+    response_format: str = "json",
+    boundary: str | None = None,
+) -> tuple[bytes, str]:
+    """Build RFC 7578 multipart/form-data body and Content-Type header for /v1/audio/transcriptions."""
+    bnd = boundary or f"----deck-asr-{os.urandom(12).hex()}"
+    parts: list[bytes] = []
+
+    def _add_field(name: str, value: str) -> None:
+        parts.append(
+            f"--{bnd}\r\n"
+            f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+            f"{value}\r\n".encode("utf-8")
+        )
+
+    parts.append(
+        f"--{bnd}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="audio.wav"\r\n'
+        "Content-Type: audio/wav\r\n\r\n".encode("utf-8")
+        + wav_bytes
+        + b"\r\n"
+    )
+    if response_format:
+        _add_field("response_format", response_format)
+    lang = (language or "").strip()
+    if lang:
+        _add_field("language", lang)
+    pr = (prompt or "").strip()
+    if pr:
+        _add_field("prompt", pr)
+    parts.append(f"--{bnd}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={bnd}"
+
+
+def transcribe_qwen_http(
+    audio_16k: np.ndarray,
+    *,
+    base_url: str | None = None,
+    language: str | None = None,
+    prompt: str | None = None,
+    timeout: float | None = None,
+) -> str:
+    """POST WAV audio to Qwen3-ASR /v1/audio/transcriptions and return stripped text."""
+    arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return ""
+    url_base = (ASR_QWEN_URL if base_url is None else base_url).rstrip("/")
+    lang = ASR_QWEN_LANG if language is None else language
+    pr = ASR_QWEN_PROMPT if prompt is None else prompt
+    to = ASR_QWEN_TIMEOUT if timeout is None else timeout
+    wav_bytes = encode_wav_s16_bytes(arr, SAMPLE_RATE)
+    body, content_type = build_multipart_transcription(wav_bytes, language=lang, prompt=pr)
+    req = urllib.request.Request(
+        f"{url_base}/v1/audio/transcriptions",
+        data=body,
+        headers={"Content-Type": content_type},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=to) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if isinstance(payload, dict):
+        return str(payload.get("text") or "").strip()
+    return ""
+
+
+def transcribe_utterance(asr, audio_16k: np.ndarray) -> tuple[str, str]:
+    """Transcribe preprocessed 16 kHz utterance via Qwen3-ASR HTTP or local SenseVoice."""
+    arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        return "", "sensevoice"
+    if ASR_ENGINE == "qwen":
+        try:
+            return transcribe_qwen_http(arr), "qwen"
+        except Exception as exc:
+            log.warning("[asr] qwen fallback -> sensevoice: %s", exc)
+    stream = asr.create_stream()
+    stream.accept_waveform(SAMPLE_RATE, arr)
+    asr.decode_stream(stream)
+    return (stream.result.text or "").strip(), "sensevoice"
 
 
 def normalize_pcm_s16(
@@ -1155,7 +1499,7 @@ def load_ack_pcm(tts) -> tuple[bytes, int]:
 
 
 def _pacat_cmd(sr: int) -> list[str]:
-    return [
+    cmd = [
         "pacat",
         "--playback",
         "--raw",
@@ -1164,6 +1508,9 @@ def _pacat_cmd(sr: int) -> list[str]:
         "--channels=1",
         "--latency-msec=150",
     ]
+    if PLAYBACK_SINK:
+        cmd.append(f"--device={PLAYBACK_SINK}")
+    return cmd
 
 
 # ---------------------------------------------------------------- streaming TTS
@@ -1732,70 +2079,61 @@ def capture_command(
     events: DaemonEventPoster,
     ack_ev: threading.Event | None = None,
 ) -> tuple[np.ndarray | None, float | None]:
-    """Capture command after wake with 480 ms silence hangover and short-blip ignore."""
-    pre: list[np.ndarray] = []
-    chunks: list[np.ndarray] = []
-    voiced = 0
-    started = False
+    """Capture command via Path A hysteresis VAD while slicing raw post-AEC audio from Path B."""
+    ring_cap = max(3 * SAMPLE_RATE, int((MAX_UTTERANCE_SECS + 1.0) * SAMPLE_RATE))
+    path_b = PathBRingBuffer(ring_cap)
+    vad = VadHysteresisStateMachine(
+        sample_rate=SAMPLE_RATE,
+        frame_samples=CHUNK_SAMPLES,
+        start_threshold=VAD_START_THRESHOLD,
+        keep_threshold=VAD_KEEP_THRESHOLD,
+        min_speech_ms=MIN_SPEECH_SECS * 1000.0,
+        hangover_ms=SILENCE_HANGOVER_SECS * 1000.0,
+        max_utterance_s=MAX_UTTERANCE_SECS,
+        pre_roll_ms=PRE_ROLL_CHUNKS * CHUNK_SECS * 1000.0,
+    )
+    noise_floor = SPEECH_RMS_THRESHOLD * 0.25
     t0 = time.monotonic()
-    last_voice = t0
+    utterance_range: tuple[int, int] | None = None
+    vad_end: float | None = None
 
     while True:
         arr = mic.read()
         if arr is None:
             return None, None
-        rms = float(np.sqrt(np.mean(arr * arr)))
+        chunk_start, chunk_end = path_b.push(arr)
         now = time.monotonic()
         if ack_ev is not None and ack_ev.is_set():
-            pre.append(arr)
-            if len(pre) > PRE_ROLL_CHUNKS:
-                pre.pop(0)
             continue
-        if rms >= SPEECH_RMS_THRESHOLD:
-            if not started:
-                started = True
-                chunks.extend(pre)
-                log.info("[vad] speech onset at +%.0fms (rms=%.4f)", (now - t0) * 1000, rms)
-                events.post("speech_start", source="vad")
-            last_voice = now
-            voiced += 1
-        if started:
-            chunks.append(arr)
-            if now - last_voice >= SILENCE_HANGOVER_SECS:
-                if voiced * CHUNK_SECS < MIN_SPEECH_SECS and (now - t0) < ONSET_TIMEOUT_SECS:
-                    log.info(
-                        "[vad] ignored short blip (voiced=%.2fs) -> continuing listen",
-                        voiced * CHUNK_SECS,
-                    )
-                    started = False
-                    voiced = 0
-                    chunks.clear()
-                    pre.clear()
-                    continue
+        prob, noise_floor = compute_path_a_score(arr, noise_floor)
+        event, span = vad.step(prob, chunk_start, chunk_end)
+        if event == "start":
+            rms = float(np.sqrt(np.mean(arr * arr)))
+            log.info("[vad] speech onset at +%.0fms (rms=%.4f, prob=%.2f)", (now - t0) * 1000, rms, prob)
+            events.post("speech_start", source="vad")
+        elif event == "blip":
+            log.info("[vad] ignored short blip -> continuing listen")
+            if now - t0 >= ONSET_TIMEOUT_SECS:
                 vad_end = time.monotonic()
-                log.info(
-                    "[vad] silence %.0fms -> end of sentence (len=%.2fs, voiced=%.2fs)",
-                    SILENCE_HANGOVER_SECS * 1000,
-                    len(chunks) * CHUNK_SECS,
-                    voiced * CHUNK_SECS,
-                )
+                log.info("[vad] onset timeout (%.1fs)", ONSET_TIMEOUT_SECS)
                 break
-            if now - t0 >= MAX_UTTERANCE_SECS:
-                vad_end = time.monotonic()
-                log.info("[vad] max utterance reached")
-                break
-        else:
-            pre.append(arr)
-            if len(pre) > PRE_ROLL_CHUNKS:
-                pre.pop(0)
+        elif event == "end" and span is not None:
+            vad_end = time.monotonic()
+            utterance_range = span
+            log.info(
+                "[vad] end of sentence (len=%.2fs)",
+                (span[1] - span[0]) / SAMPLE_RATE,
+            )
+            break
+        elif event == "idle":
             if now - t0 >= ONSET_TIMEOUT_SECS:
                 vad_end = time.monotonic()
                 log.info("[vad] onset timeout (%.1fs)", ONSET_TIMEOUT_SECS)
                 break
 
-    if voiced * CHUNK_SECS < MIN_SPEECH_SECS:
+    if utterance_range is None:
         return np.zeros(0, dtype=np.float32), vad_end
-    return np.concatenate(chunks), vad_end
+    return path_b.slice_range(utterance_range[0], utterance_range[1]), vad_end
 
 
 def wait_with_barge_in(
@@ -1871,15 +2209,14 @@ def run_turn(
 
     t_asr_start = time.monotonic()
     text = ""
+    asr_src = "none"
     if audio.size:
-        asr_audio = preprocess_for_asr(audio, SAMPLE_RATE) if ASR_PREPROCESS else audio
-        stream = asr.create_stream()
-        stream.accept_waveform(SAMPLE_RATE, asr_audio)
-        asr.decode_stream(stream)
-        text = (stream.result.text or "").strip()
+        audio_proc = preprocess_for_asr(audio, SAMPLE_RATE) if ASR_PREPROCESS else audio
+        text, asr_src = transcribe_utterance(asr, audio_proc)
     t_asr_end = time.monotonic()
     log.info(
-        "[asr] %.0fms for %.2fs audio (pre=%d) -> %r",
+        "[asr] src=%s %.0fms for %.2fs audio (pre=%d) -> %r",
+        asr_src,
         (t_asr_end - t_asr_start) * 1000,
         audio.size / SAMPLE_RATE,
         int(ASR_PREPROCESS),
@@ -2034,7 +2371,12 @@ def main() -> int:
     signal.signal(signal.SIGINT, _on_signal)
 
     last_wake = 0.0
-    log.info("[init] speech worker ready (wake_engine=%s)", WAKE_ENGINE)
+    log.info(
+        "[init] speech worker ready (wake_engine=%s playback_sink=%s asr_engine=%s)",
+        WAKE_ENGINE,
+        PLAYBACK_SINK or "default",
+        ASR_ENGINE,
+    )
 
     try:
         while not stop_requested:
