@@ -7,3 +7,6 @@ Cargo.lock
 *.wav
 *.sock
 .DS_Store
+__pycache__/
+*.py[cod]
+.superpowers/
