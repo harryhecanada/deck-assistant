@@ -232,6 +232,20 @@ class TestDeckSelfImproveMcp(unittest.TestCase):
         self.assertTrue(is_err)
         self.assertIn("does not exist", missing_res["error"])
 
+        is_err, empty_res = self.mod.handle_tool_call(runner, "repo_status", {"repo": ""})
+        self.assertTrue(is_err)
+        self.assertIn("must not be empty", empty_res["error"])
+
+        # Aggregate ok reflects per-repo failure
+        def failing_git(argv, cwd, timeout):
+            return make_completed(argv, 128, stderr="fatal: corrupt repo")
+
+        is_err, bad_all = self.mod.handle_tool_call(
+            self._runner(cmd_runner=failing_git), "repo_status", {}
+        )
+        self.assertTrue(is_err)
+        self.assertFalse(bad_all["ok"])
+
     def test_repo_pull_real_ff_and_non_git_rejection(self):
         # Non-git directory among pullable keys is rejected
         self.mic_dir.mkdir(parents=True)
@@ -354,20 +368,71 @@ class TestDeckSelfImproveMcp(unittest.TestCase):
         self.assertEqual(res["stage"], "build")
         self.assertEqual((self.live_ui_dir / "index.html").read_text(encoding="utf-8"), "<html>intact</html>")
 
+    def test_ui_build_deploy_rejects_symlinked_dist_root(self):
+        self.ui_dir_repo.mkdir(parents=True)
+        outside = self.root / "outside-dist"
+        outside.mkdir()
+        (outside / "index.html").write_text("<html>evil</html>", encoding="utf-8")
+        (self.ui_dir_repo / "dist").symlink_to(outside)
+
+        runner = self._runner(cmd_runner=lambda argv, cwd, timeout: make_completed(argv, 0))
+        is_err, res = self.mod.handle_tool_call(runner, "ui_build_deploy", {})
+        self.assertTrue(is_err)
+        self.assertIn("symlink", res["error"])
+        self.assertFalse(self.live_ui_dir.exists())
+
+    def test_ui_build_deploy_preserves_prior_backup_on_staging_error(self):
+        self.ui_dir_repo.mkdir(parents=True)
+        (self.ui_dir_repo / "dist").mkdir()
+        (self.ui_dir_repo / "dist" / "index.html").write_text("<html>new</html>", encoding="utf-8")
+
+        self.live_ui_dir.mkdir(parents=True)
+        (self.live_ui_dir / "index.html").write_text("<html>live</html>", encoding="utf-8")
+
+        backup_dir = self.root / "live-ui.bak.self_improve"
+        backup_dir.mkdir(parents=True)
+        (backup_dir / "index.html").write_text("<html>prior-backup</html>", encoding="utf-8")
+
+        runner = self._runner(cmd_runner=lambda argv, cwd, timeout: make_completed(argv, 0))
+        orig_copytree = self.mod.shutil.copytree
+
+        def fail_stage(src, dst, *args, **kwargs):
+            if ".stage." in str(dst):
+                raise OSError("simulated disk full during staging")
+            return orig_copytree(src, dst, *args, **kwargs)
+
+        self.mod.shutil.copytree = fail_stage
+        try:
+            is_err, res = self.mod.handle_tool_call(runner, "ui_build_deploy", {})
+        finally:
+            self.mod.shutil.copytree = orig_copytree
+
+        self.assertTrue(is_err)
+        self.assertIn("simulated disk full", res["error"])
+        self.assertEqual((backup_dir / "index.html").read_text(encoding="utf-8"), "<html>prior-backup</html>")
+        self.assertEqual((self.live_ui_dir / "index.html").read_text(encoding="utf-8"), "<html>live</html>")
+
+    def test_ui_dir_rejects_dotdot_final_segment(self):
+        bad_env = dict(self.env, DECK_UI_DIR=str(self.root / "foo" / ".."))
+        is_err, res = self.mod.handle_tool_call(self._runner(env=bad_env), "ui_rollback", {})
+        self.assertTrue(is_err)
+        self.assertIn("invalid UI directory", res["error"])
+
     def test_ui_self_test_asset_extraction_and_path_traversal_filtering(self):
         self.live_ui_dir.mkdir(parents=True)
         (self.live_ui_dir / "index.html").write_text(
             """<!doctype html>
 <html>
 <head>
+  <link rel="stylesheet" href="/styles-1b56f482bc1e81c.css">
   <link rel="stylesheet" href="./style.css">
   <link rel="stylesheet" href="../secret.css">
-  <link rel="stylesheet" href="/etc/abs.css">
+  <link rel="stylesheet" href="/../etc/passwd">
   <link rel="stylesheet" href="https://cdn.example.com/ext.css">
-  <link rel="stylesheet" href="//cdn.example.com/proto.css">
+  <link rel="stylesheet" href="//evil.com/x.js">
   <link rel="preload" href="assets/app_bg.wasm?v=1" as="fetch">
   <script src="assets/%2e%2e/traversal.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?bad=../escape"></script>
   <script type="module">
     import init from './mod.js';
     init('../escape.wasm');
@@ -379,22 +444,22 @@ class TestDeckSelfImproveMcp(unittest.TestCase):
         )
         StubHTTPHandler.routes = {
             "/api/health": (200, "application/json", b'{"ok":true}'),
+            "/styles-1b56f482bc1e81c.css": (200, "text/css", b"body{}"),
             "/style.css": (200, "text/css", b"body{}"),
             "/assets/app_bg.wasm": (200, "application/wasm", b"\x00asm"),
-            "/app.js": (200, "application/javascript", b""),
             "/mod.js": (200, "application/javascript", b""),
         }
 
         runner = self._runner()
         is_err, res = self.mod.handle_tool_call(runner, "ui_self_test", {})
-        self.assertFalse(is_err)
-        self.assertTrue(res["ok"])
+        self.assertTrue(is_err, "rejected_assets must fail ui_self_test")
+        self.assertFalse(res["ok"])
         self.assertTrue(res["health"]["ok"])
         self.assertFalse(res["huahua_ui"]["active"])
         self.assertTrue(res["huahua_ui"]["non_fatal"])
 
         checked = [a["asset"] for a in res["assets_checked"]]
-        self.assertEqual(checked, ["style.css", "assets/app_bg.wasm", "app.js", "mod.js"])
+        self.assertEqual(checked, ["styles-1b56f482bc1e81c.css", "style.css", "assets/app_bg.wasm", "mod.js"])
         self.assertTrue(all(a["ok"] for a in res["assets_checked"]))
 
         rejected_raw = {r["raw"] for r in res["rejected_assets"]}
@@ -402,16 +467,69 @@ class TestDeckSelfImproveMcp(unittest.TestCase):
             rejected_raw,
             {
                 "../secret.css",
-                "/etc/abs.css",
+                "/../etc/passwd",
                 "https://cdn.example.com/ext.css",
-                "//cdn.example.com/proto.css",
+                "//evil.com/x.js",
                 "assets/%2e%2e/traversal.js",
+                "app.js?bad=../escape",
                 "../escape.wasm",
             },
         )
         self.assertEqual(
             StubHTTPHandler.requested_paths,
-            ["/api/health", "/style.css", "/assets/app_bg.wasm", "/app.js", "/mod.js"],
+            ["/api/health", "/styles-1b56f482bc1e81c.css", "/style.css", "/assets/app_bg.wasm", "/mod.js"],
+        )
+
+    def test_ui_self_test_root_relative_pass_empty_missing_and_symlink(self):
+        StubHTTPHandler.routes = {
+            "/api/health": (200, "application/json", b'{"ok":true}'),
+            "/styles-abc.css": (200, "text/css", b"body{}"),
+            "/deck-assistant-ui-wasm-abc.js": (200, "application/javascript", b""),
+            "/deck-assistant-ui-wasm-abc_bg.wasm": (200, "application/wasm", b"\x00asm"),
+        }
+        runner = self._runner()
+
+        # Missing index.html
+        is_err, res = self.mod.handle_tool_call(runner, "ui_self_test", {})
+        self.assertTrue(is_err)
+        self.assertFalse(res["ok"])
+        self.assertIn("index.html not found", res["index_error"])
+
+        # Symlinked index.html
+        self.live_ui_dir.mkdir(parents=True)
+        outside_html = self.root / "outside.html"
+        outside_html.write_text('<link rel="stylesheet" href="/styles-abc.css">', encoding="utf-8")
+        index_path = self.live_ui_dir / "index.html"
+        index_path.symlink_to(outside_html)
+        is_err, res = self.mod.handle_tool_call(runner, "ui_self_test", {})
+        self.assertTrue(is_err)
+        self.assertFalse(res["ok"])
+        self.assertIn("symlink", res["index_error"])
+        index_path.unlink()
+
+        # Empty asset list must NOT silently pass
+        index_path.write_text("<html><body>no assets</body></html>", encoding="utf-8")
+        is_err, res = self.mod.handle_tool_call(runner, "ui_self_test", {})
+        self.assertTrue(is_err)
+        self.assertFalse(res["ok"])
+        self.assertIn("no valid local", res["assets_error"])
+
+        # Clean Trunk root-relative HTML passes
+        index_path.write_text(
+            """<html><head>
+            <link rel="stylesheet" href="/styles-abc.css">
+            <link rel="preload" href="/deck-assistant-ui-wasm-abc_bg.wasm" as="fetch">
+            <script type="module">import init from '/deck-assistant-ui-wasm-abc.js';</script>
+            </head></html>""",
+            encoding="utf-8",
+        )
+        is_err, res = self.mod.handle_tool_call(runner, "ui_self_test", {})
+        self.assertFalse(is_err)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["rejected_assets"], [])
+        self.assertEqual(
+            [a["asset"] for a in res["assets_checked"]],
+            ["styles-abc.css", "deck-assistant-ui-wasm-abc_bg.wasm", "deck-assistant-ui-wasm-abc.js"],
         )
 
     def test_core_test_build_deploy_stops_on_test_failure(self):
@@ -471,6 +589,26 @@ class TestDeckSelfImproveMcp(unittest.TestCase):
                 ["systemctl", "--user", "restart", "deck-assistant-voice.service"],
             ],
         )
+
+    def test_core_test_build_deploy_health_failure(self):
+        rel_dir = self.core_dir / "target" / "release"
+        rel_dir.mkdir(parents=True)
+        new_bin = rel_dir / "deck-assistantd"
+        new_bin.write_text("new-bin", encoding="utf-8")
+        new_bin.chmod(0o755)
+
+        StubHTTPHandler.routes = {"/api/health": (503, "application/json", b'{"ok":false}')}
+        runner = self._runner(
+            cmd_runner=lambda argv, cwd, timeout: make_completed(argv, 0),
+            health_retries=2,
+        )
+        is_err, res = self.mod.handle_tool_call(runner, "core_test_build_deploy", {})
+        self.assertTrue(is_err)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["stage"], "health")
+        self.assertEqual(res["health"]["status"], 503)
+        self.assertEqual(self.mod.DEFAULT_HEALTH_RETRIES, 24)
+        self.assertEqual(self.mod.DEFAULT_HEALTH_RETRY_DELAY, 0.5)
 
     def test_service_status_and_allowlisted_restart(self):
         calls = []

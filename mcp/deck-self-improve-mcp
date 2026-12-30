@@ -9,11 +9,13 @@ Never executes arbitrary commands, never uses shell=True, never prints secrets.
 from __future__ import annotations
 
 import html.parser
+import http.client
 import json
 import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -29,8 +31,8 @@ SERVER_INFO = {"name": "deck-self-improve", "version": "1.0.0"}
 DEFAULT_HTTP_TIMEOUT_SECS = 10.0
 DEFAULT_CMD_TIMEOUT_SECS = 60.0
 DEFAULT_BUILD_TIMEOUT_SECS = 900.0
-DEFAULT_HEALTH_RETRIES = 5
-DEFAULT_HEALTH_RETRY_DELAY = 0.2
+DEFAULT_HEALTH_RETRIES = 24
+DEFAULT_HEALTH_RETRY_DELAY = 0.5
 MAX_OUTPUT_CHARS = 8000
 
 BACKUP_SUFFIX = ".bak.self_improve"
@@ -124,7 +126,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "ui_self_test",
         "description": (
             "Probe <DECK_API_BASE>/api/health, check linked local .css/.js/.wasm assets "
-            "from <ui_dir>/index.html for HTTP 200 (rejecting '..', absolute, and external URLs), "
+            "from <ui_dir>/index.html for HTTP 200 (allowing safe single-leading-'/' "
+            "root-relative assets while rejecting '..', '//host', ':', schemes, and external URLs), "
             "and check <HUAHUA_UI_URL>/api/state (non-fatal if inactive)."
         ),
         "inputSchema": {
@@ -269,9 +272,10 @@ def classify_asset_url(raw: str) -> tuple[str | None, str | None]:
     """Classify a candidate URL from index.html.
 
     Returns:
-      (normalized_relative_path, None) for valid local .css/.js/.wasm assets.
-      (None, rejection_reason) for unsafe/external/absolute/traversal asset URLs.
-      (None, None) for non-asset URLs (not ending in .css/.js/.wasm).
+      (normalized_relative_path, None) for valid local .css/.js/.wasm assets
+        (including safe single-leading-'/' same-origin root-relative Trunk URLs).
+      (None, rejection_reason) for unsafe/external/traversal asset URLs.
+      (None, None) for benign non-asset URLs (not ending in .css/.js/.wasm).
     """
     cleaned_raw = raw.strip()
     if not cleaned_raw:
@@ -279,23 +283,29 @@ def classify_asset_url(raw: str) -> tuple[str | None, str | None]:
 
     parsed = urllib.parse.urlsplit(cleaned_raw)
     unquoted_path = _fully_unquote(parsed.path)
+    unquoted_query = _fully_unquote(parsed.query)
+
+    if "\x00" in cleaned_raw or "\x00" in unquoted_path or "\x00" in unquoted_query:
+        return None, "null byte in path"
+    if "\\" in cleaned_raw or "\\" in unquoted_path or "\\" in unquoted_query:
+        return None, "backslash not allowed"
+    if cleaned_raw.startswith("//") or unquoted_path.startswith("//"):
+        return None, "external URL"
+
+    path_parts = unquoted_path.split("/")
+    query_parts = re.split(r"[/?&=]", unquoted_query)
+    if any(part == ".." for part in path_parts) or any(part == ".." for part in query_parts):
+        return None, "path traversal not allowed"
+
     if not unquoted_path.lower().endswith(ALLOWED_ASSET_EXTENSIONS):
         return None, None
 
-    if parsed.scheme or parsed.netloc or cleaned_raw.startswith("//"):
+    if parsed.scheme or parsed.netloc:
         return None, "external URL"
-    if "\x00" in cleaned_raw or "\x00" in unquoted_path:
-        return None, "null byte in path"
-    if "\\" in cleaned_raw or "\\" in unquoted_path:
-        return None, "backslash not allowed"
-    if unquoted_path.startswith("/"):
-        return None, "absolute path not allowed"
+    if ":" in cleaned_raw or ":" in unquoted_path:
+        return None, "colon not allowed in asset URL"
 
-    parts = unquoted_path.split("/")
-    if any(part == ".." for part in parts):
-        return None, "path traversal not allowed"
-
-    norm_parts = [part for part in parts if part not in ("", ".")]
+    norm_parts = [part for part in path_parts if part not in ("", ".")]
     if not norm_parts:
         return None, "empty asset path"
 
@@ -303,6 +313,8 @@ def classify_asset_url(raw: str) -> tuple[str | None, str | None]:
 
 
 def _reject_symlinks_in_tree(root: pathlib.Path) -> None:
+    if root.is_symlink():
+        raise ValueError(f"refusing symlinked root directory: {root}")
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         base = pathlib.Path(dirpath)
         for name in dirnames + filenames:
@@ -348,12 +360,23 @@ def _atomic_copy_file(src: pathlib.Path, dst: pathlib.Path) -> None:
         raise ValueError(f"source must be a regular file: {src}")
     if dst.is_symlink():
         raise ValueError(f"refusing to replace symlink file: {dst}")
-    tmp = dst.parent / f"{dst.name}.new"
+    tmp = dst.parent / f"{dst.name}.new.{uuid.uuid4().hex[:8]}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    created = False
     try:
-        shutil.copy2(src, tmp)
+        src_mode = stat.S_IMODE(src.stat().st_mode)
+        fd = os.open(tmp, flags, 0o600)
+        created = True
+        with os.fdopen(fd, "wb") as out_f, src.open("rb") as in_f:
+            shutil.copyfileobj(in_f, out_f)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.chmod(tmp, src_mode)
         os.replace(tmp, dst)
     except Exception:
-        if tmp.exists():
+        if created:
             tmp.unlink(missing_ok=True)
         raise
 
@@ -390,7 +413,7 @@ class SelfImproveRunner:
             "DECK_UI_DIR",
             pathlib.Path.home() / ".local" / "share" / "deck-assistant" / "ui",
         )
-        if not path.name:
+        if not path.name or path.name in (".", ".."):
             raise ValueError(f"invalid UI directory: {path}")
         return path
 
@@ -458,7 +481,7 @@ class SelfImproveRunner:
                 "ok": False,
                 "error": f"HTTP {exc.code}: {exc.reason}",
             }
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             reason = getattr(exc, "reason", str(exc))
             return {
                 "url": url,
@@ -514,10 +537,12 @@ class SelfImproveRunner:
         return info
 
     def repo_status(self, repo: str | None = None) -> tuple[bool, dict[str, Any]]:
-        if repo is not None and repo != "":
+        if repo is not None:
             if not isinstance(repo, str):
                 raise ValueError("repo must be a string")
             key = repo.strip()
+            if not key:
+                raise ValueError(f"repo must not be empty; allowed: {', '.join(REPO_ORDER)}")
             path = self.repo_path(key)
             if not path.is_dir():
                 return True, {"error": f"repo '{key}' directory does not exist: {path}"}
@@ -532,10 +557,11 @@ class SelfImproveRunner:
                 missing.append(key)
                 continue
             repos[key] = self._single_repo_status(key, path)
-        result: dict[str, Any] = {"ok": True, "repos": repos}
+        all_ok = all(info["ok"] for info in repos.values())
+        result: dict[str, Any] = {"ok": all_ok, "repos": repos}
         if missing:
             result["missing"] = missing
-        return False, result
+        return (not all_ok), result
 
     def repo_pull(self, repo: Any) -> tuple[bool, dict[str, Any]]:
         if not isinstance(repo, str) or not repo.strip():
@@ -591,15 +617,13 @@ class SelfImproveRunner:
         _reject_symlinks_in_tree(dist_dir)
 
         live_ui = self.ui_dir()
+        if live_ui.is_symlink():
+            raise ValueError(f"refusing symlinked UI directory: {live_ui}")
         backup_dir = self.ui_backup_dir(live_ui)
         live_ui.parent.mkdir(parents=True, exist_ok=True)
 
-        backup_created = False
-        if live_ui.exists():
-            _backup_directory(live_ui, backup_dir)
-            backup_created = True
-
         stage_dir = live_ui.parent / f".{live_ui.name}.stage.{uuid.uuid4().hex[:8]}"
+        backup_created = False
         try:
             shutil.copytree(dist_dir, stage_dir, symlinks=False)
             live_assets = live_ui / "assets"
@@ -611,6 +635,9 @@ class SelfImproveRunner:
                     dirs_exist_ok=True,
                 )
             copied_entries = sorted(p.name for p in stage_dir.iterdir())
+            if live_ui.exists():
+                _backup_directory(live_ui, backup_dir)
+                backup_created = True
             _replace_dir_atomic(stage_dir, live_ui)
         except Exception:
             if stage_dir.exists():
@@ -640,7 +667,9 @@ class SelfImproveRunner:
         rejected_assets: list[dict[str, str]] = []
         index_error: str | None = None
 
-        if not index_path.is_file():
+        if index_path.is_symlink():
+            index_error = f"refusing symlinked index.html: {index_path}"
+        elif not index_path.is_file():
             index_error = f"index.html not found: {index_path}"
         else:
             html_text = index_path.read_text(encoding="utf-8", errors="replace")
@@ -662,8 +691,8 @@ class SelfImproveRunner:
             "non_fatal": True,
         }
 
-        all_assets_ok = all(item["ok"] for item in assets_checked)
-        ok = health["ok"] and index_error is None and all_assets_ok
+        all_assets_ok = bool(assets_checked) and all(item["ok"] for item in assets_checked)
+        ok = health["ok"] and index_error is None and not rejected_assets and all_assets_ok
         payload: dict[str, Any] = {
             "ok": ok,
             "health": health,
@@ -674,6 +703,8 @@ class SelfImproveRunner:
         }
         if index_error is not None:
             payload["index_error"] = index_error
+        elif not assets_checked:
+            payload["assets_error"] = "no valid local .css/.js/.wasm assets found in index.html"
         return (not ok), payload
 
     def ui_rollback(self) -> tuple[bool, dict[str, Any]]:
