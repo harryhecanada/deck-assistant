@@ -1,0 +1,15 @@
+[Unit]
+Description=Deck Dual-Mic Far-Field Virtual Microphone Pipeline
+PartOf=deck-assistant-session.target
+After=pipewire.service wireplumber.service pipewire-pulse.service
+Wants=pipewire.service wireplumber.service pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/deck-mic setup-virtual-mic
+ExecStart=/usr/bin/deck-mic run-pipeline --virtual-sink deck_farfield_sink
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=deck-assistant-session.target

@@ -1,7 +1,10 @@
 [Unit]
 Description=Steam Deck Home Assistant Mode Session
+Requires=graphical-session.target
 BindsTo=graphical-session.target
-Wants=deck-assistant-session.service deck-assistant-voice.service
-After=graphical-session-pre.target pipewire.service wireplumber.service
+After=graphical-session.target pipewire.service wireplumber.service
+PropagatesStopTo=graphical-session.target
+
+Wants=deck-mic-pipeline.service deck-assistant-voice.service deck-assistant-session.service
 RefuseManualStart=no
 RefuseManualStop=no

@@ -1,11 +1,12 @@
 [Unit]
-Description=Deck Assistant Always-On Voice Daemon
+Description=Deck Assistant Always-On Voice and UI Daemon
 PartOf=deck-assistant-session.target
-After=pipewire.service wireplumber.service
+After=pipewire.service wireplumber.service deck-mic-pipeline.service
+Wants=deck-mic-pipeline.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/deck-assistantd --config /etc/deck-assistant/config.toml
+ExecStart=/bin/bash -c 'CFG="$HOME/.config/deck-assistant/config.toml"; [ -f "$CFG" ] || CFG="/etc/deck-assistant/config.toml"; exec /usr/bin/deck-assistantd --config "$CFG"'
 Restart=always
 RestartSec=2
 

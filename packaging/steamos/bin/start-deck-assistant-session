@@ -1,9 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+systemctl --user stop deck-assistant-session.target 2>/dev/null || true
+systemctl --user stop graphical-session-pre.target 2>/dev/null || true
+systemctl --user reset-failed 2>/dev/null || true
+
 export DECK_ASSISTANT_SESSION=1
 export XDG_CURRENT_DESKTOP=deck-assistant
 export XDG_SESSION_TYPE=wayland
+
+dbus-update-activation-environment --systemd \
+    DECK_ASSISTANT_SESSION \
+    XDG_CURRENT_DESKTOP \
+    XDG_SESSION_TYPE \
+    XDG_RUNTIME_DIR \
+    PATH 2>/dev/null || true
 
 systemctl --user import-environment \
     DECK_ASSISTANT_SESSION \
@@ -12,4 +23,8 @@ systemctl --user import-environment \
     XDG_RUNTIME_DIR \
     PATH
 
-exec systemctl --user --wait start deck-assistant-session.target
+trap 'systemctl --user stop deck-assistant-session.target' HUP INT TERM
+
+systemctl --user --wait start deck-assistant-session.target &
+wait
+systemctl --user stop graphical-session-pre.target 2>/dev/null || true
