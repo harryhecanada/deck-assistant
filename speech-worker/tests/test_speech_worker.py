@@ -862,6 +862,59 @@ class TestFarfieldDualPath(unittest.TestCase):
         self.assertGreaterEqual(p_sp, 0.60)
         self.assertEqual(floor_sp, 0.001)
 
+        quiet_speech = np.full(320, 0.005, dtype=np.float32)
+        p_qsp, _ = sw.compute_path_a_score(quiet_speech, noise_floor=0.00125)
+        self.assertGreaterEqual(p_qsp, 0.60)
+
+        ambient = np.full(320, 0.001, dtype=np.float32)
+        p_amb, _ = sw.compute_path_a_score(ambient, noise_floor=0.00125)
+        self.assertLess(p_amb, 0.25)
+
+    def test_compute_path_a_steady_noise_does_not_pin_vad(self) -> None:
+        for noise_rms in (0.0035, 0.0045):
+            with self.subTest(noise_rms=noise_rms):
+                vad = sw.VadHysteresisStateMachine(
+                    sample_rate=16000,
+                    frame_samples=320,
+                    start_threshold=0.60,
+                    keep_threshold=0.28,
+                    min_speech_ms=220.0,
+                    hangover_ms=650.0,
+                    max_utterance_s=28.0,
+                    pre_roll_ms=280.0,
+                )
+                noise_floor = sw.SPEECH_RMS_THRESHOLD * 0.25
+                speech_frame = np.full(320, 0.01, dtype=np.float32)
+                noise_frame = np.full(320, noise_rms, dtype=np.float32)
+
+                pos = 0
+                started = False
+                for _ in range(20):  # 0.4 s real speech
+                    prob, noise_floor = sw.compute_path_a_score(speech_frame, noise_floor)
+                    ev, _ = vad.step(prob, pos, pos + 320)
+                    pos += 320
+                    if ev == "start":
+                        started = True
+                self.assertTrue(started)
+
+                end_frame = None
+                end_span = None
+                for i in range(150):  # 3.0 s steady noise below threshold_rms
+                    prob, noise_floor = sw.compute_path_a_score(noise_frame, noise_floor)
+                    ev, span = vad.step(prob, pos, pos + 320)
+                    pos += 320
+                    if ev == "end":
+                        end_frame = i
+                        end_span = span
+                        break
+
+                self.assertIsNotNone(end_frame)
+                self.assertIsNotNone(end_span)
+                assert end_frame is not None
+                # Must finish well under 3.0 s (150 frames) and never pin to 28.0 s
+                self.assertLess((end_frame + 1) * 0.02, 2.0)
+                self.assertEqual(vad.state, "idle")
+
     def test_encode_wav_and_multipart_transcription(self) -> None:
         samples = np.array([0.0, 0.5, -0.5, 1.0], dtype=np.float32)
         wav = sw.encode_wav_s16_bytes(samples, sr=16000)
@@ -923,6 +976,19 @@ class TestFarfieldDualPath(unittest.TestCase):
         ):
             with self.assertLogs(sw.log, level="WARNING"):
                 self.assertEqual(sw.transcribe_utterance(fake_asr, audio), ("本地识别", "sensevoice"))
+
+        for bad_json in (b"[]", b'{"result": "missing text"}', b'{"text": 123}'):
+            with (
+                self.subTest(bad_json=bad_json),
+                mock.patch.object(sw, "ASR_ENGINE", "qwen"),
+                mock.patch.object(sw.urllib.request, "urlopen", return_value=_FakeResp(bad_json)),
+            ):
+                with self.assertLogs(sw.log, level="WARNING"):
+                    self.assertEqual(sw.transcribe_utterance(fake_asr, audio), ("本地识别", "sensevoice"))
+
+        with mock.patch.object(sw, "ASR_ENGINE", "sensevoice"):
+            with self.assertLogs(sw.log, level="WARNING"):
+                self.assertEqual(sw.transcribe_utterance(None, audio), ("", "none"))
 
     def test_pacat_cmd_playback_sink(self) -> None:
         with mock.patch.object(sw, "PLAYBACK_SINK", "aec_speaker_ref"):

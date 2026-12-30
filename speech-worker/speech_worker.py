@@ -490,15 +490,16 @@ def compute_path_a_score(
         return 0.0, floor
     rms = float(np.sqrt(np.mean(arr * arr, dtype=np.float64)))
     if rms < floor:
+        updated_floor = 0.80 * floor + 0.20 * rms
+    elif rms < threshold_rms:
         updated_floor = 0.92 * floor + 0.08 * rms
-    elif rms < 0.5 * threshold_rms:
-        updated_floor = 0.98 * floor + 0.02 * rms
     else:
         updated_floor = floor
     updated_floor = max(updated_floor, 1e-6)
-    snr_score = (rms / updated_floor - 1.0) / 1.5
-    lvl_score = 0.65 * (rms / max(float(threshold_rms), 1e-6))
-    prob = max(0.0, min(1.0, snr_score, lvl_score))
+    snr = rms / updated_floor
+    snr_score = max(0.0, min(1.0, (snr - 1.5) / 2.0))
+    lvl_score = max(0.0, min(1.0, rms / max(float(threshold_rms), 1e-6)))
+    prob = max(0.0, min(1.0, 0.75 * snr_score + 0.25 * lvl_score))
     return prob, updated_floor
 
 
@@ -590,9 +591,9 @@ def transcribe_qwen_http(
     )
     with urllib.request.urlopen(req, timeout=to) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
-    if isinstance(payload, dict):
-        return str(payload.get("text") or "").strip()
-    return ""
+    if not isinstance(payload, dict) or not isinstance(payload.get("text"), str):
+        raise RuntimeError("invalid Qwen ASR JSON response")
+    return payload["text"].strip()
 
 
 def transcribe_utterance(asr, audio_16k: np.ndarray) -> tuple[str, str]:
@@ -605,6 +606,9 @@ def transcribe_utterance(asr, audio_16k: np.ndarray) -> tuple[str, str]:
             return transcribe_qwen_http(arr), "qwen"
         except Exception as exc:
             log.warning("[asr] qwen fallback -> sensevoice: %s", exc)
+    if asr is None:
+        log.warning("[asr] sensevoice recognizer unavailable; returning empty transcript")
+        return "", "none"
     stream = asr.create_stream()
     stream.accept_waveform(SAMPLE_RATE, arr)
     asr.decode_stream(stream)
