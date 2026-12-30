@@ -453,6 +453,11 @@ def _apply_audio_settings_checked(payload: Any) -> tuple[dict[str, Any], bool]:
         cur_settings["asr_hotwords"] = list(cur_settings["asr_hotwords"])
         cur_params = _LIVE_AUDIO_SETTINGS["params"]
         updated_any = False
+        vad_setting_updated = False
+        wake_setting_updated = False
+        barge_in_sens_updated = False
+        barge_in_enabled_updated = False
+        hangover_setting_updated = False
 
         for pct_key in ("vad_sensitivity_pct", "wake_sensitivity_pct", "barge_in_sensitivity_pct"):
             if pct_key in settings_obj:
@@ -460,22 +465,32 @@ def _apply_audio_settings_checked(payload: Any) -> tuple[dict[str, Any], bool]:
                 if num is not None:
                     cur_settings[pct_key] = _round_half_up(max(0.0, min(100.0, num)))
                     updated_any = True
+                    if pct_key == "vad_sensitivity_pct":
+                        vad_setting_updated = True
+                    elif pct_key == "wake_sensitivity_pct":
+                        wake_setting_updated = True
+                    elif pct_key == "barge_in_sensitivity_pct":
+                        barge_in_sens_updated = True
 
         if "hangover_ms_override" in settings_obj:
             raw_ov = settings_obj["hangover_ms_override"]
             if raw_ov is None:
                 cur_settings["hangover_ms_override"] = None
+                hangover_setting_updated = True
                 updated_any = True
             else:
                 num = _finite_number(raw_ov)
                 if num is not None:
                     cur_settings["hangover_ms_override"] = _round_half_up(max(300.0, min(1500.0, num)))
+                    hangover_setting_updated = True
                     updated_any = True
 
         for bool_key in ("barge_in_enabled", "night_volume_cap_enabled"):
             if bool_key in settings_obj and isinstance(settings_obj[bool_key], bool):
                 cur_settings[bool_key] = settings_obj[bool_key]
                 updated_any = True
+                if bool_key == "barge_in_enabled":
+                    barge_in_enabled_updated = True
 
         if "follow_up_window_secs" in settings_obj:
             num = _finite_number(settings_obj["follow_up_window_secs"])
@@ -513,19 +528,59 @@ def _apply_audio_settings_checked(payload: Any) -> tuple[dict[str, Any], bool]:
         raw_vad = params_obj.get("vad") if isinstance(params_obj.get("vad"), dict) else None
         raw_wake = params_obj.get("wake") if isinstance(params_obj.get("wake"), dict) else None
         raw_barge = params_obj.get("barge_in") if isinstance(params_obj.get("barge_in"), dict) else None
-
-        if not updated_any and raw_vad is None and raw_wake is None and raw_barge is None:
-            return _copy_audio_settings(_LIVE_AUDIO_SETTINGS), False
+        raw_asr_prompt = params_obj.get("asr_prompt") if isinstance(params_obj.get("asr_prompt"), str) else None
 
         vad_next = (
-            _normalize_vad_dict(raw_vad, float(cur_settings["vad_sensitivity_pct"]))
-            if raw_vad is not None
-            else vad_params_from_sensitivity(float(cur_settings["vad_sensitivity_pct"]))
+            vad_params_from_sensitivity(float(cur_settings["vad_sensitivity_pct"]))
+            if vad_setting_updated
+            else dict(cur_params["vad"])
         )
+        raw_vad_has_hangover = False
+        if raw_vad is not None:
+            vad_base = dict(vad_next)
+            start_keep_applied = False
+            other_vad_applied = False
+            for key in (
+                "start_threshold",
+                "keep_threshold",
+                "speech_rms_threshold",
+                "vad_energy_db",
+                "wake_threshold",
+            ):
+                val = _finite_number(raw_vad.get(key))
+                if val is None or (key == "speech_rms_threshold" and val <= 0.0):
+                    continue
+                vad_next[key] = val
+                if key in ("start_threshold", "keep_threshold"):
+                    start_keep_applied = True
+                else:
+                    other_vad_applied = True
+            if float(vad_next["start_threshold"]) <= float(vad_next["keep_threshold"]):
+                vad_next["start_threshold"] = vad_base["start_threshold"]
+                vad_next["keep_threshold"] = vad_base["keep_threshold"]
+                start_keep_applied = False
+            for key in ("min_speech_ms", "hangover_ms"):
+                val = _finite_number(raw_vad.get(key))
+                if val is not None and val > 0.0:
+                    vad_next[key] = _round_half_up(val)
+                    other_vad_applied = True
+                    if key == "hangover_ms":
+                        raw_vad_has_hangover = True
+            if start_keep_applied or other_vad_applied:
+                updated_any = True
+
         if cur_settings["hangover_ms_override"] is not None:
             vad_next["hangover_ms"] = int(cur_settings["hangover_ms_override"])
+        elif hangover_setting_updated and not raw_vad_has_hangover:
+            vad_next["hangover_ms"] = int(
+                vad_params_from_sensitivity(float(cur_settings["vad_sensitivity_pct"]))["hangover_ms"]
+            )
 
-        wake_next = wake_params_from_sensitivity(float(cur_settings["wake_sensitivity_pct"]))
+        wake_next = (
+            wake_params_from_sensitivity(float(cur_settings["wake_sensitivity_pct"]))
+            if wake_setting_updated
+            else dict(cur_params["wake"])
+        )
         if raw_wake is not None:
             for key, min_val in (
                 ("wake_threshold", 1e-6),
@@ -537,28 +592,42 @@ def _apply_audio_settings_checked(payload: Any) -> tuple[dict[str, Any], bool]:
                 val = _finite_number(raw_wake.get(key))
                 if val is not None and val >= min_val:
                     wake_next[key] = val
+                    updated_any = True
 
-        barge_next = barge_in_params_from_sensitivity(
-            float(cur_settings["barge_in_sensitivity_pct"]),
-            enabled=bool(cur_settings["barge_in_enabled"]),
+        barge_next = (
+            barge_in_params_from_sensitivity(
+                float(cur_settings["barge_in_sensitivity_pct"]),
+                enabled=bool(cur_settings["barge_in_enabled"]),
+            )
+            if barge_in_sens_updated
+            else dict(cur_params["barge_in"])
         )
+        if barge_in_enabled_updated:
+            barge_next["enabled"] = bool(cur_settings["barge_in_enabled"])
         if raw_barge is not None:
             if isinstance(raw_barge.get("enabled"), bool):
                 barge_next["enabled"] = raw_barge["enabled"]
                 cur_settings["barge_in_enabled"] = raw_barge["enabled"]
+                updated_any = True
             rms_val = _finite_number(raw_barge.get("barge_in_rms"))
             if rms_val is not None and rms_val > 0.0:
                 barge_next["barge_in_rms"] = rms_val
+                updated_any = True
             chunks_val = _finite_number(raw_barge.get("barge_in_chunks"))
             if chunks_val is not None and chunks_val >= 1.0:
                 barge_next["barge_in_chunks"] = _round_half_up(chunks_val)
+                updated_any = True
 
         if hotwords_updated:
             asr_prompt = "，".join(cur_settings["asr_hotwords"])
-        elif isinstance(params_obj.get("asr_prompt"), str):
-            asr_prompt = params_obj["asr_prompt"].strip()
+        elif raw_asr_prompt is not None:
+            asr_prompt = raw_asr_prompt.strip()
+            updated_any = True
         else:
             asr_prompt = str(cur_params["asr_prompt"])
+
+        if not updated_any:
+            return _copy_audio_settings(_LIVE_AUDIO_SETTINGS), False
 
         next_bundle = {
             "settings": cur_settings,
@@ -1632,14 +1701,14 @@ def build_kws_loose(
             if tok.startswith(":"):
                 rewritten.append(f":{score:.2f}")
             elif tok.startswith("#"):
-                rewritten.append(f"#{threshold:.2f}")
+                rewritten.append(f"#{threshold:.3f}")
             else:
                 rewritten.append(tok)
         out_lines.append(" ".join(rewritten))
     loose_path = Path(tempfile.gettempdir()) / "keywords_huahua_loose.txt"
     loose_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
     log.info(
-        "[init] loading loose KWS tier (score=%.2f, thr=%.2f)",
+        "[init] loading loose KWS tier (score=%.2f, thr=%.3f)",
         score,
         threshold,
     )
@@ -2458,10 +2527,14 @@ class DualMicWakeWatcher:
         self._threshold = float(wake_p["wake_threshold"] if threshold is None else threshold)
         self._min_rms = float(wake_p["min_rms"] if min_rms is None else min_rms)
 
-    def _build_cmd(self) -> list[str]:
-        with self._lock:
-            thr = self._threshold
-            min_rms = self._min_rms
+    def _build_cmd(self, threshold: float | None = None, min_rms: float | None = None) -> list[str]:
+        if threshold is None or min_rms is None:
+            with self._lock:
+                thr = self._threshold if threshold is None else threshold
+                rms = self._min_rms if min_rms is None else min_rms
+        else:
+            thr = threshold
+            rms = min_rms
         return [
             DUALMIC_PYTHON,
             "-u",
@@ -2477,7 +2550,7 @@ class DualMicWakeWatcher:
             "--cooldown-ms",
             str(DUALMIC_COOLDOWN_MS),
             "--min-rms",
-            f"{min_rms:.5f}",
+            f"{rms:.5f}",
         ]
 
     def update_thresholds(self, threshold: float, min_rms: float) -> bool:
@@ -2563,7 +2636,11 @@ class DualMicWakeWatcher:
     def _loop(self) -> None:
         backoff = 1.0
         while not self._stop_ev.is_set():
-            cmd = self._build_cmd()
+            with self._lock:
+                thr = self._threshold
+                min_rms = self._min_rms
+                self._restart_requested.clear()
+            cmd = self._build_cmd(threshold=thr, min_rms=min_rms)
             log.info("[init] launching dualmic wake detector: %s", " ".join(cmd))
             try:
                 proc = subprocess.Popen(
@@ -2578,23 +2655,34 @@ class DualMicWakeWatcher:
                 time.sleep(min(5.0, backoff))
                 backoff = min(5.0, backoff * 2.0)
                 continue
+            stale_thresholds = False
             with self._lock:
                 self._proc = proc
-            if proc.stderr is not None:
+                if (self._threshold, self._min_rms) != (thr, min_rms):
+                    self._restart_requested.set()
+                    stale_thresholds = True
+            if stale_thresholds:
+                log.info("[dualmic] thresholds changed during spawn; restarting detector")
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            elif proc.stderr is not None:
                 threading.Thread(target=self._log_stderr, args=(proc.stderr,), daemon=True).start()
             try:
-                assert proc.stdout is not None
-                for raw in proc.stdout:
-                    if self._stop_ev.is_set():
-                        break
-                    line = raw.strip()
-                    if not line.startswith("WAKE"):
-                        continue
-                    if self._is_suppressed():
-                        log.info("[dualmic] ignored wake while suppressed/speaking: %s", line)
-                        continue
-                    backoff = 1.0
-                    self._q.put(line)
+                if not stale_thresholds:
+                    assert proc.stdout is not None
+                    for raw in proc.stdout:
+                        if self._stop_ev.is_set():
+                            break
+                        line = raw.strip()
+                        if not line.startswith("WAKE"):
+                            continue
+                        if self._is_suppressed():
+                            log.info("[dualmic] ignored wake while suppressed/speaking: %s", line)
+                            continue
+                        backoff = 1.0
+                        self._q.put(line)
             except Exception as exc:
                 if not self._stop_ev.is_set():
                     log.warning("[dualmic] stdout read error: %s", exc)
@@ -2623,6 +2711,7 @@ def capture_command(
     events: DaemonEventPoster,
     ack_ev: threading.Event | None = None,
     onset_timeout_secs: float | None = None,
+    finish_on_blip_timeout: bool = True,
 ) -> tuple[np.ndarray | None, float | None]:
     """Capture command via Path A hysteresis VAD while slicing raw post-AEC audio from Path B."""
     vad_cfg = get_live_vad_config()
@@ -2644,6 +2733,7 @@ def capture_command(
     t0 = time.monotonic()
     utterance_range: tuple[int, int] | None = None
     vad_end: float | None = None
+    emitted_start = False
 
     while True:
         arr = mic.read()
@@ -2663,6 +2753,7 @@ def capture_command(
             rms = float(np.sqrt(np.mean(arr * arr)))
             log.info("[vad] speech onset at +%.0fms (rms=%.4f, prob=%.2f)", (now - t0) * 1000, rms, prob)
             events.post("speech_start", source="vad")
+            emitted_start = True
         elif event == "blip":
             log.info("[vad] ignored short blip -> continuing listen")
             if now - t0 >= onset_timeout:
@@ -2684,6 +2775,8 @@ def capture_command(
                 break
 
     if utterance_range is None:
+        if emitted_start and finish_on_blip_timeout:
+            events.post("finish", source="vad_blip_timeout")
         return np.zeros(0, dtype=np.float32), vad_end
     return path_b.slice_range(utterance_range[0], utterance_range[1]), vad_end
 
@@ -2771,6 +2864,7 @@ def run_turn(
         events,
         ack_ev=speaker.ack_ev if is_wake_src else None,
         onset_timeout_secs=onset_timeout_secs,
+        finish_on_blip_timeout=is_follow_up,
     )
     if audio is None or t_vad_end is None:
         return "mic_dead"
@@ -2799,6 +2893,7 @@ def run_turn(
     if not text or PUNCT_ONLY.match(text):
         if is_follow_up:
             log.info("[follow-up] empty transcript -> returning to idle")
+            events.post("finish", source="follow_up_empty")
             return "silence"
         play_th = speaker.start_stream(clause_q)
         clause_q.put("没听清，请再说一次。")
@@ -2927,6 +3022,11 @@ def main() -> int:
             min_rms=float(live_wake["min_rms"]),
         )
         wake_watcher_ref[0] = wake_watcher
+        latest_wake = get_live_audio_settings()["params"]["wake"]
+        wake_watcher.update_thresholds(
+            float(latest_wake["wake_threshold"]),
+            float(latest_wake["min_rms"]),
+        )
         wake_watcher.start()
 
     stereo_ring = (

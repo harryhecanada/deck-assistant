@@ -1348,6 +1348,216 @@ class TestAudioSettingsSuite(unittest.TestCase):
         self.assertIsNone(res)
         self.assertEqual(stopped, [])
 
+    def test_apply_audio_settings_rejects_malformed_inner_params_and_preserves_defaults(self) -> None:
+        # Seed custom wake/barge-in/vad values via params (simulating env-seeded startup defaults).
+        seeded = sw.apply_audio_settings(
+            {
+                "params": {
+                    "vad": {"start_threshold": 0.72, "keep_threshold": 0.31},
+                    "wake": {
+                        "wake_threshold": 0.091,
+                        "bias_prob": 0.33,
+                        "min_rms": 0.0042,
+                        "loose_threshold": 0.025,
+                        "loose_score": 3.5,
+                    },
+                    "barge_in": {"barge_in_rms": 0.135, "barge_in_chunks": 17},
+                }
+            }
+        )
+        self.assertAlmostEqual(float(seeded["params"]["wake"]["wake_threshold"]), 0.091, places=6)
+        self.assertAlmostEqual(float(seeded["params"]["barge_in"]["barge_in_rms"]), 0.135, places=6)
+
+        # Partial settings patch preserves unrelated env-seeded params.
+        patched, applied = sw._apply_audio_settings_checked(
+            {"settings": {"follow_up_window_secs": 7}}
+        )
+        self.assertTrue(applied)
+        self.assertEqual(patched["params"]["follow_up_window_secs"], 7)
+        self.assertAlmostEqual(float(patched["params"]["vad"]["start_threshold"]), 0.72, places=6)
+        self.assertAlmostEqual(float(patched["params"]["wake"]["wake_threshold"]), 0.091, places=6)
+        self.assertAlmostEqual(float(patched["params"]["wake"]["min_rms"]), 0.0042, places=6)
+        self.assertAlmostEqual(float(patched["params"]["barge_in"]["barge_in_rms"]), 0.135, places=6)
+        self.assertEqual(patched["params"]["barge_in"]["barge_in_chunks"], 17)
+
+        # Malformed inner params must return applied=False and leave state untouched.
+        before = sw.get_live_audio_settings()
+        for bad in (
+            {"params": {"wake": {"wake_threshold": "bad"}}},
+            {"params": {"vad": {"start_threshold": "bad"}}},
+            {"params": {"vad": {"start_threshold": 0.2, "keep_threshold": 0.5}}},
+            {"params": {"barge_in": {"barge_in_rms": 0.0}}},
+            {"params": {"asr_prompt": 123}},
+        ):
+            with self.subTest(bad=bad):
+                res, was_applied = sw._apply_audio_settings_checked(bad)
+                self.assertFalse(was_applied)
+                self.assertEqual(res, before)
+                self.assertEqual(sw.get_live_audio_settings(), before)
+
+        # Standalone params.asr_prompt is recognized and applied.
+        prompt_cfg, prompt_applied = sw._apply_audio_settings_checked(
+            {"params": {"asr_prompt": "  客厅，书房  "}}
+        )
+        self.assertTrue(prompt_applied)
+        self.assertEqual(prompt_cfg["params"]["asr_prompt"], "客厅，书房")
+
+    def test_build_kws_loose_preserves_three_decimal_threshold_precision(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            kws_dir = Path(tmp) / "kws"
+            kws_dir.mkdir()
+            for name in (
+                "tokens.txt",
+                "encoder-epoch-99-avg-1.int8.onnx",
+                "decoder-epoch-99-avg-1.int8.onnx",
+                "joiner-epoch-99-avg-1.int8.onnx",
+            ):
+                (kws_dir / name).write_text("", encoding="utf-8")
+            kw_file = Path(tmp) / "keywords.txt"
+            kw_file.write_text("h uā h uā :2.60 #0.10\n", encoding="utf-8")
+
+            captured: dict[str, object] = {}
+
+            def fake_spotter(**kwargs):
+                captured["text"] = Path(kwargs["keywords_file"]).read_text(encoding="utf-8")
+                captured["threshold"] = kwargs["keywords_threshold"]
+                return object()
+
+            fake_sherpa = types.SimpleNamespace(KeywordSpotter=fake_spotter)
+            with (
+                mock.patch.object(sw, "sherpa_onnx", fake_sherpa),
+                mock.patch.object(sw, "KWS_DIR", kws_dir),
+                mock.patch.object(sw, "KEYWORDS_FILE", kw_file),
+                mock.patch.object(sw.tempfile, "gettempdir", return_value=tmp),
+            ):
+                sw.build_kws_loose(loose_score=3.8, loose_threshold=0.015)
+
+        self.assertIn("#0.015", str(captured["text"]))
+        self.assertNotIn("#0.01\n", str(captured["text"]))
+        self.assertAlmostEqual(float(captured["threshold"]), 0.015, places=6)
+
+    def test_dualmic_loop_respawns_when_thresholds_change_during_popen(self) -> None:
+        watcher = sw.DualMicWakeWatcher(threshold=0.06, min_rms=0.002)
+        cmds: list[list[str]] = []
+        procs: list[object] = []
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.terminated = False
+                self.stdout = iter([])
+                self.stderr = None
+
+            def poll(self):
+                return 0 if self.terminated else None
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def wait(self, timeout=None) -> int:
+                self.terminated = True
+                return 0
+
+            def kill(self) -> None:
+                self.terminated = True
+
+        def fake_popen(cmd, **_kwargs):
+            cmds.append(list(cmd))
+            proc = _FakeProc()
+            procs.append(proc)
+            if len(cmds) == 1:
+                # Simulate a WS threshold update arriving mid-Popen before _proc is stored.
+                watcher.update_thresholds(0.03, 0.0012)
+            else:
+                watcher._stop_ev.set()
+            return proc
+
+        with mock.patch.object(sw.subprocess, "Popen", side_effect=fake_popen):
+            watcher._loop()
+
+        self.assertEqual(len(cmds), 2)
+        self.assertTrue(procs[0].terminated)
+        self.assertEqual(cmds[0][cmds[0].index("--threshold") + 1], "0.0600")
+        self.assertEqual(cmds[0][cmds[0].index("--min-rms") + 1], "0.00200")
+        self.assertEqual(cmds[1][cmds[1].index("--threshold") + 1], "0.0300")
+        self.assertEqual(cmds[1][cmds[1].index("--min-rms") + 1], "0.00120")
+
+    def test_follow_up_empty_and_blip_timeout_post_finish(self) -> None:
+        import itertools
+
+        class _FakeMic:
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                self._frames = iter(frames)
+
+            def read(self) -> np.ndarray | None:
+                return next(self._frames, None)
+
+        events_log: list[tuple[str, dict[str, object]]] = []
+        fake_events = types.SimpleNamespace(post=lambda ev, **kw: events_log.append((ev, kw)))
+
+        # 1) Blip followed by onset timeout posts finish(source="vad_blip_timeout").
+        sw.apply_vad_config({"sensitivity_pct": 100})
+        blip_frames = [np.full(320, 0.05, dtype=np.float32) for _ in range(2)] + [
+            np.full(320, 0.0, dtype=np.float32) for _ in range(80)
+        ]
+        clock_blip = itertools.count(0.0, 0.02)
+        with (
+            mock.patch.object(sw, "ONSET_TIMEOUT_SECS", 0.5),
+            mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock_blip)),
+        ):
+            audio, vad_end = sw.capture_command(_FakeMic(blip_frames), fake_events)
+        self.assertIsNotNone(vad_end)
+        self.assertEqual(audio.size, 0)
+        self.assertEqual(
+            events_log,
+            [("speech_start", {"source": "vad"}), ("finish", {"source": "vad_blip_timeout"})],
+        )
+
+        # 2) Truly silent timeout posts no spurious finish.
+        events_log.clear()
+        silent_frames = [np.full(320, 0.0, dtype=np.float32) for _ in range(40)]
+        clock_silent = itertools.count(0.0, 0.02)
+        with (
+            mock.patch.object(sw, "ONSET_TIMEOUT_SECS", 0.3),
+            mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock_silent)),
+        ):
+            audio_silent, vad_end_silent = sw.capture_command(_FakeMic(silent_frames), fake_events)
+        self.assertIsNotNone(vad_end_silent)
+        self.assertEqual(audio_silent.size, 0)
+        self.assertEqual(events_log, [])
+
+        # 3) Follow-up empty/punctuation ASR branch posts finish(source="follow_up_empty").
+        events_log.clear()
+        fake_speaker = types.SimpleNamespace(
+            ack_ev=sw.threading.Event(),
+            play_ack_async=lambda: None,
+        )
+        with (
+            mock.patch.object(
+                sw,
+                "capture_command",
+                return_value=(np.full(1600, 0.05, dtype=np.float32), 1.0),
+            ),
+            mock.patch.object(sw, "transcribe_utterance", return_value=("。", "sensevoice")),
+        ):
+            res = sw.run_turn(
+                _FakeMic([]),
+                None,
+                None,
+                None,
+                fake_speaker,
+                fake_events,
+                "follow_up",
+                is_follow_up=True,
+            )
+        self.assertEqual(res, "silence")
+        self.assertEqual(
+            events_log,
+            [("speech_end", {"source": "vad"}), ("finish", {"source": "follow_up_empty"})],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

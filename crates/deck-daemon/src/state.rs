@@ -112,13 +112,26 @@ pub fn audio_settings_path(_cfg: &AppConfig) -> PathBuf {
 }
 
 pub fn load_audio_settings(path: &Path, fallback_vad_pct: u8) -> AudioSettings {
-    let mut settings = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<AudioSettings>(&raw).ok())
-        .unwrap_or_else(|| AudioSettings {
+    let mut settings = match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<AudioSettings>(&raw) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to parse persisted audio settings; falling back to defaults"
+                );
+                AudioSettings {
+                    vad_sensitivity_pct: fallback_vad_pct,
+                    ..AudioSettings::default()
+                }
+            }
+        },
+        Err(_) => AudioSettings {
             vad_sensitivity_pct: fallback_vad_pct,
             ..AudioSettings::default()
-        });
+        },
+    };
     settings.clamp_in_place();
     settings
 }
@@ -216,6 +229,7 @@ pub struct AppState {
     pub avatars_dir: Option<String>,
     pub ui_state_path: Option<PathBuf>,
     pub audio_settings_path: PathBuf,
+    pub audio_settings_write_lock: Mutex<()>,
     pub training_cfg: TrainingConfig,
     pub training_child: Mutex<Option<Child>>,
     pub tts_cfg: TtsConfig,
@@ -259,8 +273,12 @@ impl AppState {
         let audio_settings_path = {
             static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
             let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
             std::env::temp_dir().join(format!(
-                "deck-assistant-test-audio-settings-{}-{seq}.json",
+                "deck-assistant-test-audio-settings-{}-{nanos}-{seq}.json",
                 std::process::id()
             ))
         };
@@ -329,6 +347,7 @@ impl AppState {
             avatars_dir,
             ui_state_path: state_path,
             audio_settings_path,
+            audio_settings_write_lock: Mutex::new(()),
             training_cfg: cfg.training.clone(),
             training_child: Mutex::new(None),
             tts_cfg: cfg.tts.clone(),
@@ -538,6 +557,7 @@ impl AppState {
         &self,
         patch: AudioSettingsPatch,
     ) -> (AudioSettings, ResolvedAudioParams) {
+        let _guard = self.audio_settings_write_lock.lock().await;
         let (settings, params) = {
             let mut hub = self.hub.write().await;
             let mut next = hub.audio_settings.clone();
@@ -549,12 +569,24 @@ impl AppState {
             hub.audio_params = params.clone();
             (next, params)
         };
-        if let Err(err) = save_audio_settings(&self.audio_settings_path, &settings) {
-            tracing::warn!(
-                path = %self.audio_settings_path.display(),
-                error = %err,
-                "failed to persist audio settings"
-            );
+        let path = self.audio_settings_path.clone();
+        let to_save = settings.clone();
+        match tokio::task::spawn_blocking(move || save_audio_settings(&path, &to_save)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    path = %self.audio_settings_path.display(),
+                    error = %err,
+                    "failed to persist audio settings"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.audio_settings_path.display(),
+                    error = %err,
+                    "audio settings persistence task panicked or was cancelled"
+                );
+            }
         }
         let _ = self.ws_tx.send(WsMessage::VadConfig {
             sensitivity_pct: params.vad.sensitivity_pct,
@@ -1129,5 +1161,77 @@ mod tests {
     fn audio_settings_path_uses_deck_assistant_data_dir() {
         let path = audio_settings_path(&AppConfig::default());
         assert!(path.ends_with("deck-assistant/audio_settings.json"));
+    }
+
+    #[test]
+    fn load_audio_settings_falls_back_on_corrupt_json() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("deck-audio-settings-corrupt-{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audio_settings.json");
+        std::fs::write(&path, "{not valid json").unwrap();
+
+        let loaded = load_audio_settings(&path, 42);
+        assert_eq!(loaded.vad_sensitivity_pct, 42);
+        assert_eq!(
+            loaded.follow_up_window_secs,
+            AudioSettings::default().follow_up_window_secs
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn update_audio_settings_serializes_disk_and_broadcast_order() {
+        let cfg = AppConfig::default();
+        let harness = deck_harness::build_harness(&cfg.harness).unwrap();
+        let state = AppState::new(&cfg, harness, false);
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        let mut handles = Vec::new();
+        for pct in (10u8..=85u8).step_by(5) {
+            let st = Arc::clone(&state);
+            handles.push(tokio::spawn(async move {
+                st.update_audio_settings(AudioSettingsPatch {
+                    vad_sensitivity_pct: Some(pct),
+                    ..AudioSettingsPatch::default()
+                })
+                .await
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let (final_settings, _final_params) = state.get_audio_settings().await;
+        let on_disk = load_audio_settings(&state.audio_settings_path, 0);
+        assert_eq!(on_disk, final_settings);
+
+        let mut last_audio_pct = None;
+        let mut pairs = 0usize;
+        loop {
+            match ws_rx.try_recv() {
+                Ok(WsMessage::VadConfig {
+                    sensitivity_pct, ..
+                }) => match ws_rx.try_recv() {
+                    Ok(WsMessage::AudioSettings { settings, .. }) => {
+                        assert_eq!(settings.vad_sensitivity_pct, sensitivity_pct);
+                        last_audio_pct = Some(settings.vad_sensitivity_pct);
+                        pairs += 1;
+                    }
+                    other => panic!("expected AudioSettings right after VadConfig, got {other:?}"),
+                },
+                Ok(other) => panic!("unexpected ws message: {other:?}"),
+                Err(broadcast::error::TryRecvError::Empty) => break,
+                Err(err) => panic!("ws recv error: {err}"),
+            }
+        }
+        assert_eq!(pairs, 16);
+        assert_eq!(last_audio_pct, Some(final_settings.vad_sensitivity_pct));
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
     }
 }
