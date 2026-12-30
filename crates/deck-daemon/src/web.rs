@@ -4,9 +4,14 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -17,15 +22,19 @@ use deck_core::{
 };
 use deck_harness::HarnessEvent;
 use deck_session::{detect_current_session, execute_switch_plan, plan_switch, SessionMode};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::commands;
 use crate::hardware;
 use crate::smarthome;
-use crate::state::{save_persisted_active_avatar, unix_now, AppState, WsMessage};
+use crate::state::{
+    save_persisted_active_avatar, split_into_clauses, unix_now, unix_now_f64, AppState, WsMessage,
+};
+use crate::tts_cache;
 
 const FALLBACK_STATUS_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
@@ -97,6 +106,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/ws", get(ws_handler))
         .route("/api/voice/prompt", post(post_voice_prompt))
         .route("/api/voice/wake", post(post_voice_wake))
+        .route("/api/voice/event", post(post_voice_event))
+        .route("/api/voice/turn", post(post_voice_turn))
         .route("/api/timers", post(create_timer))
         .route("/api/timers/:id/pause", post(pause_timer))
         .route("/api/timers/:id/resume", post(resume_timer))
@@ -115,6 +126,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/training/toggle", post(post_training_toggle))
         .route("/api/tts", post(post_tts))
         .route("/api/tts/stop", post(post_tts_stop))
+        .route("/api/tts/edge", get(get_tts_edge_pcm))
+        .route("/api/tts/pcm", get(get_tts_edge_pcm))
         .route("/api/avatars", get(get_avatars))
         .route("/api/avatar/select", post(post_avatar_select))
         .route("/api/avatar/emotion", post(post_avatar_emotion))
@@ -778,6 +791,548 @@ async fn post_voice_wake(
             "snapshot": snap,
         })),
     )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VoiceEventBody {
+    event: String,
+    #[serde(default)]
+    keyword: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    emotion: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    followup_secs: Option<u64>,
+    #[serde(default)]
+    brightness_pct: Option<u8>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+async fn post_voice_event(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<VoiceEventBody>,
+) -> impl IntoResponse {
+    let event = body.event.trim().to_ascii_lowercase();
+    if event.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "event cannot be empty" })),
+        );
+    }
+
+    let mapped_state = match event.as_str() {
+        "wake" | "speech_start" => Some(AssistantState::Listening),
+        "speech_end" => Some(AssistantState::Processing),
+        "speak_start" => Some(AssistantState::Speaking),
+        "speak_end" | "idle" | "cancel" | "finish" => Some(AssistantState::Idle),
+        "error" => Some(AssistantState::Error),
+        _ => None,
+    };
+
+    let (next_state, was_ducked) = {
+        let mut hub = state.hub.write().await;
+        if let Some(st) = mapped_state {
+            hub.assistant_state = st;
+        }
+        if let Some(ref raw_emotion) = body.emotion {
+            let em = raw_emotion.trim().to_ascii_lowercase();
+            if ALLOWED_EMOTIONS.contains(&em.as_str()) {
+                hub.avatar_emotion = em;
+            }
+        }
+        if let Some(secs) = body.followup_secs {
+            hub.followup_until_unix = (secs > 0).then(|| unix_now() + secs);
+        }
+        (hub.assistant_state, hub.media_ducked)
+    };
+
+    match event.as_str() {
+        "wake" | "speech_start" => {
+            state.stop_speaking().await;
+            state.screen_power.wake().await;
+            if !was_ducked {
+                state.duck_media().await;
+            }
+        }
+        "finish" | "idle" | "cancel" | "error" => {
+            state.screen_power.end_turn().await;
+            if was_ducked {
+                state.unduck_media().await;
+            }
+        }
+        _ => {}
+    }
+
+    tracing::info!(
+        event = %event,
+        source = body.source.as_deref().unwrap_or("external"),
+        keyword = body.keyword.as_deref().unwrap_or(""),
+        reason = body.reason.as_deref().unwrap_or(""),
+        assistant_state = ?next_state,
+        "voice event"
+    );
+
+    let _ = state.ws_tx.send(WsMessage::VoiceEvent {
+        event,
+        ts: unix_now_f64(),
+        text: body.text,
+        source: body.source,
+        brightness_pct: body.brightness_pct,
+    });
+    state.broadcast_snapshot().await;
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "assistant_state": next_state,
+        })),
+    )
+}
+
+#[derive(Default)]
+struct StreamingClauseSplitter {
+    buf: String,
+    next_index: usize,
+}
+
+impl StreamingClauseSplitter {
+    fn push(&mut self, chunk: &str) -> Vec<(usize, String)> {
+        let mut ready = Vec::new();
+        for ch in chunk.chars() {
+            match ch {
+                '\n' => self.flush_buf(&mut ready),
+                '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';' => {
+                    self.buf.push(ch);
+                    self.flush_buf(&mut ready);
+                }
+                ',' | '，' => {
+                    self.buf.push(ch);
+                    if self.buf.chars().count() >= 12 {
+                        self.flush_buf(&mut ready);
+                    }
+                }
+                _ => self.buf.push(ch),
+            }
+        }
+        ready
+    }
+
+    fn finish(&mut self) -> Vec<(usize, String)> {
+        let mut ready = Vec::new();
+        self.flush_buf(&mut ready);
+        ready
+    }
+
+    fn flush_buf(&mut self, ready: &mut Vec<(usize, String)>) {
+        let trimmed = self.buf.trim();
+        if !trimmed.is_empty() {
+            let idx = self.next_index;
+            self.next_index += 1;
+            ready.push((idx, trimmed.to_string()));
+        }
+        self.buf.clear();
+    }
+}
+
+struct VoiceTurnGuard {
+    state: Arc<AppState>,
+    ducked_by_turn: bool,
+    completed: bool,
+    abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for VoiceTurnGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Some(handle) = self.abort_handle.take() {
+            handle.abort();
+        }
+        let state = Arc::clone(&self.state);
+        let ducked_by_turn = self.ducked_by_turn;
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let changed = {
+                    let mut hub = state.hub.write().await;
+                    if hub.assistant_state == AssistantState::Processing {
+                        hub.assistant_state = AssistantState::Idle;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                state.screen_power.end_turn().await;
+                if ducked_by_turn {
+                    state.unduck_media().await;
+                }
+                if changed || ducked_by_turn {
+                    state.broadcast_snapshot().await;
+                }
+            });
+        }
+    }
+}
+
+struct GuardedSseStream {
+    rx: mpsc::Receiver<Result<Event, Infallible>>,
+    _guard: Option<VoiceTurnGuard>,
+}
+
+impl Stream for GuardedSseStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.rx).poll_recv(cx)
+    }
+}
+
+fn sse_json(event: &str, payload: Value) -> Event {
+    Event::default()
+        .event(event)
+        .data(payload.to_string())
+}
+
+#[derive(Debug, Deserialize)]
+struct VoiceTurnBody {
+    text: String,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    speak_via_daemon: bool,
+}
+
+async fn post_voice_turn(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<VoiceTurnBody>,
+) -> Response {
+    let text = body.text.trim().to_string();
+    if text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "turn text cannot be empty" })),
+        )
+            .into_response();
+    }
+    let source = body
+        .source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("voice")
+        .to_string();
+    let speak_via_daemon = body.speak_via_daemon;
+
+    state.push_turn("user", text.clone(), &source).await;
+
+    if let Some(reply) = commands::try_handle_local_command(&state, &text).await {
+        let (emotion_opt, clean_reply) = extract_emotion_tag(&reply);
+        let emotion = emotion_opt.unwrap_or_else(|| "neutral".into());
+        {
+            let mut hub = state.hub.write().await;
+            hub.followup_until_unix = Some(unix_now() + 8);
+            hub.avatar_emotion = emotion.clone();
+        }
+        let saved_id = if clean_reply.trim().is_empty() {
+            0
+        } else {
+            state
+                .push_turn("assistant", clean_reply.clone(), "local")
+                .await
+        };
+        if speak_via_daemon {
+            state.play_chime(ChimeKind::Done);
+            state.speak_text(clean_reply.clone()).await;
+        }
+        state.broadcast_snapshot().await;
+
+        let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+        let _ = tx
+            .send(Ok(sse_json("emotion", json!({ "emotion": emotion }))))
+            .await;
+        for (idx, clause) in split_into_clauses(&clean_reply).into_iter().enumerate() {
+            let _ = tx
+                .send(Ok(sse_json(
+                    "clause",
+                    json!({ "clause": clause, "index": idx }),
+                )))
+                .await;
+        }
+        let _ = tx
+            .send(Ok(sse_json(
+                "done",
+                json!({
+                    "turn_id": saved_id,
+                    "handled_locally": true,
+                    "emotion": emotion,
+                    "reply": clean_reply,
+                }),
+            )))
+            .await;
+
+        return Sse::new(GuardedSseStream { rx, _guard: None })
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let (turn_id, already_ducked) = {
+        let mut hub = state.hub.write().await;
+        hub.followup_until_unix = None;
+        hub.assistant_state = AssistantState::Processing;
+        (hub.next_turn_id, hub.media_ducked)
+    };
+    state.screen_power.wake().await;
+    let ducked_by_turn = !already_ducked;
+    if ducked_by_turn {
+        state.duck_media().await;
+    }
+    state.broadcast_snapshot().await;
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
+    let task_state = Arc::clone(&state);
+    let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_done_flag = Arc::clone(&done_flag);
+
+    let handle = tokio::spawn(async move {
+        let turn_future = async {
+            let mut rx_ev = task_state
+                .harness
+                .send_turn(&text)
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let mut reply = String::new();
+            let mut err_msg = None;
+            let mut stripper = LeadingEmotionStripper::default();
+            let mut splitter = StreamingClauseSplitter::default();
+            let mut emotion_sent = false;
+
+            while let Some(ev) = rx_ev.recv().await {
+                match ev {
+                    HarnessEvent::Delta(chunk) => {
+                        let clean_opt = stripper.push(&chunk);
+                        if !emotion_sent {
+                            if let Some(em) = stripper.emotion() {
+                                emotion_sent = true;
+                                {
+                                    let mut hub = task_state.hub.write().await;
+                                    hub.avatar_emotion = em.to_string();
+                                }
+                                if tx
+                                    .send(Ok(sse_json("emotion", json!({ "emotion": em }))))
+                                    .await
+                                    .is_err()
+                                {
+                                    return Err("client disconnected".into());
+                                }
+                            }
+                        }
+                        if let Some(clean_delta) = clean_opt {
+                            reply.push_str(&clean_delta);
+                            let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
+                                turn_id,
+                                delta: clean_delta.clone(),
+                            });
+                            if tx
+                                .send(Ok(sse_json("delta", json!({ "delta": clean_delta }))))
+                                .await
+                                .is_err()
+                            {
+                                return Err("client disconnected".into());
+                            }
+                            for (idx, clause) in splitter.push(&clean_delta) {
+                                if tx
+                                    .send(Ok(sse_json(
+                                        "clause",
+                                        json!({ "clause": clause, "index": idx }),
+                                    )))
+                                    .await
+                                    .is_err()
+                                {
+                                    return Err("client disconnected".into());
+                                }
+                            }
+                        }
+                    }
+                    HarnessEvent::ToolCall { name, args } => {
+                        if let Some(pending) = stripper.finish() {
+                            reply.push_str(&pending);
+                            for (idx, clause) in splitter.push(&pending) {
+                                let _ = tx
+                                    .send(Ok(sse_json(
+                                        "clause",
+                                        json!({ "clause": clause, "index": idx }),
+                                    )))
+                                    .await;
+                            }
+                        }
+                        let snippet = format!("[tool:{name} {args}]");
+                        reply.push_str(&snippet);
+                        let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
+                            turn_id,
+                            delta: snippet.clone(),
+                        });
+                        let _ = tx
+                            .send(Ok(sse_json("delta", json!({ "delta": snippet }))))
+                            .await;
+                    }
+                    HarnessEvent::Done => {
+                        if let Some(pending) = stripper.finish() {
+                            reply.push_str(&pending);
+                            let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
+                                turn_id,
+                                delta: pending.clone(),
+                            });
+                            let _ = tx
+                                .send(Ok(sse_json("delta", json!({ "delta": pending }))))
+                                .await;
+                            for (idx, clause) in splitter.push(&pending) {
+                                let _ = tx
+                                    .send(Ok(sse_json(
+                                        "clause",
+                                        json!({ "clause": clause, "index": idx }),
+                                    )))
+                                    .await;
+                            }
+                        }
+                        for (idx, clause) in splitter.finish() {
+                            let _ = tx
+                                .send(Ok(sse_json(
+                                    "clause",
+                                    json!({ "clause": clause, "index": idx }),
+                                )))
+                                .await;
+                        }
+                        break;
+                    }
+                    HarnessEvent::Error(msg) => {
+                        err_msg = Some(msg);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(msg) = err_msg {
+                Err(msg)
+            } else {
+                Ok((stripper.emotion().map(ToOwned::to_owned), emotion_sent, reply))
+            }
+        };
+
+        let result = match tokio::time::timeout(Duration::from_secs(90), turn_future).await {
+            Ok(res) => res,
+            Err(_) => Err("harness turn timed out after 90s".into()),
+        };
+
+        if ducked_by_turn {
+            task_state.unduck_media().await;
+        }
+
+        match result {
+            Ok((stream_emotion, emotion_sent, reply)) => {
+                let (fallback_emotion, clean_reply) = extract_emotion_tag(&reply);
+                let final_emotion = stream_emotion
+                    .or(fallback_emotion)
+                    .unwrap_or_else(|| "neutral".into());
+                if !emotion_sent {
+                    let _ = tx
+                        .send(Ok(sse_json("emotion", json!({ "emotion": final_emotion }))))
+                        .await;
+                }
+                {
+                    let mut hub = task_state.hub.write().await;
+                    hub.assistant_state = AssistantState::Idle;
+                    hub.followup_until_unix = Some(unix_now() + 8);
+                    hub.avatar_emotion = final_emotion.clone();
+                }
+                let saved_id = if clean_reply.trim().is_empty() {
+                    0
+                } else {
+                    task_state
+                        .push_turn("assistant", clean_reply.clone(), "harness")
+                        .await
+                };
+                let _ = task_state.ws_tx.send(WsMessage::HarnessDone {
+                    turn_id: saved_id,
+                    reply: clean_reply.clone(),
+                });
+                if speak_via_daemon {
+                    task_state.play_chime(ChimeKind::Done);
+                    task_state.speak_text(clean_reply.clone()).await;
+                }
+                task_state.broadcast_snapshot().await;
+                task_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx
+                    .send(Ok(sse_json(
+                        "done",
+                        json!({
+                            "turn_id": saved_id,
+                            "handled_locally": false,
+                            "emotion": final_emotion,
+                            "reply": clean_reply,
+                        }),
+                    )))
+                    .await;
+            }
+            Err(err) => {
+                {
+                    let mut hub = task_state.hub.write().await;
+                    if hub.assistant_state == AssistantState::Processing {
+                        hub.assistant_state = AssistantState::Idle;
+                    }
+                }
+                task_state.screen_power.end_turn().await;
+                task_state.broadcast_snapshot().await;
+                task_done_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx
+                    .send(Ok(sse_json("error", json!({ "error": err }))))
+                    .await;
+            }
+        }
+    });
+
+    let guard = VoiceTurnGuard {
+        state,
+        ducked_by_turn,
+        completed: false,
+        abort_handle: Some(handle.abort_handle()),
+    };
+
+    struct CompletionAwareStream {
+        inner: GuardedSseStream,
+        done_flag: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Stream for CompletionAwareStream {
+        type Item = Result<Event, Infallible>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let poll = Pin::new(&mut self.inner.rx).poll_recv(cx);
+            if matches!(poll, Poll::Ready(None))
+                && self.done_flag.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(ref mut g) = self.inner._guard {
+                    g.completed = true;
+                }
+            }
+            poll
+        }
+    }
+
+    Sse::new(CompletionAwareStream {
+        inner: GuardedSseStream {
+            rx,
+            _guard: Some(guard),
+        },
+        done_flag,
+    })
+    .keep_alive(KeepAlive::default())
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1468,6 +2023,63 @@ async fn post_tts(
 async fn post_tts_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     state.stop_speaking().await;
     (StatusCode::OK, Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct EdgeTtsQuery {
+    text: String,
+    #[serde(default)]
+    voice: Option<String>,
+}
+
+async fn get_tts_edge_pcm(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<EdgeTtsQuery>,
+) -> Response {
+    let text = query.text.trim();
+    if text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "text query parameter cannot be empty" })),
+        )
+            .into_response();
+    }
+    let voice = tts_cache::resolve_edge_voice(&state.tts_cfg, query.voice.as_deref());
+    if !tts_cache::is_safe_voice_name(voice) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("invalid voice name '{voice}'") })),
+        )
+            .into_response();
+    }
+
+    match tts_cache::get_or_synthesize_edge_pcm(&state.tts_cfg, voice, text).await {
+        Ok(res) => {
+            let mut resp = (StatusCode::OK, res.pcm).into_response();
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-tts-cache"),
+                HeaderValue::from_static(if res.cache_hit { "hit" } else { "miss" }),
+            );
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-tts-sample-rate"),
+                HeaderValue::from_static("24000"),
+            );
+            resp.headers_mut().insert(
+                header::HeaderName::from_static("x-tts-format"),
+                HeaderValue::from_static("s16le"),
+            );
+            resp
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 pub fn resolve_avatars_dir(configured: Option<&str>) -> Option<PathBuf> {
@@ -3083,5 +3695,204 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn voice_event_updates_state_and_broadcasts_ws_voice_event() {
+        let cfg = AppConfig::default();
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let mut ws_rx = state.ws_tx.subscribe();
+        let app = build_router(state);
+
+        let cases = [
+            (r#"{"event":"wake","keyword":"花花","source":"kws"}"#, "listening"),
+            (r#"{"event":"speech_end","source":"asr"}"#, "processing"),
+            (r#"{"event":"speak_start","emotion":"happy"}"#, "speaking"),
+            (r#"{"event":"finish","followup_secs":8}"#, "idle"),
+            (r#"{"event":"error","reason":"asr_fail"}"#, "error"),
+            (r#"{"event":"cancel"}"#, "idle"),
+        ];
+
+        for (payload, expected_state) in cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/voice/event")
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = json_body(resp).await;
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["assistant_state"], expected_state);
+        }
+
+        let mut saw_voice_events = 0usize;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if matches!(msg, WsMessage::VoiceEvent { .. }) {
+                saw_voice_events += 1;
+            }
+        }
+        assert_eq!(saw_voice_events, cases.len());
+    }
+
+    struct ChunkedMockHarness;
+
+    #[async_trait::async_trait]
+    impl deck_harness::AgentHarness for ChunkedMockHarness {
+        async fn send_turn(
+            &self,
+            _prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, deck_harness::HarnessError> {
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                for chunk in ["[hap", "py] 你好！", "今天天气", "很不错。"] {
+                    let _ = tx.send(HarnessEvent::Delta(chunk.into())).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let _ = tx.send(HarnessEvent::Done).await;
+            });
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_turn_sse_streams_local_fast_path_and_chunked_harness() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let mut state = AppState::new(&cfg, Box::new(ChunkedMockHarness), false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(state);
+
+        // 1. Local fast path (ZH volume)
+        let local_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"音量调到五十"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_resp.status(), StatusCode::OK);
+        assert!(local_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream"));
+        let local_body = String::from_utf8(
+            axum::body::to_bytes(local_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(local_body.contains("event: emotion"), "{local_body}");
+        assert!(local_body.contains("event: clause"), "{local_body}");
+        assert!(local_body.contains("\"handled_locally\":true"), "{local_body}");
+        assert!(local_body.contains("50%"), "{local_body}");
+
+        // 2. Chunked harness SSE streaming emits emotion, deltas, incremental clauses, and done
+        let stream_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"跟我聊聊天"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let stream_body = String::from_utf8(
+            axum::body::to_bytes(stream_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(stream_body.contains("\"emotion\":\"happy\""), "{stream_body}");
+        assert!(stream_body.contains("\"clause\":\"你好！\""), "{stream_body}");
+        assert!(
+            stream_body.contains("\"clause\":\"今天天气很不错。\""),
+            "{stream_body}"
+        );
+        assert!(
+            stream_body.contains("\"handled_locally\":false"),
+            "{stream_body}"
+        );
+        assert!(
+            stream_body.contains("\"reply\":\"你好！今天天气很不错。\""),
+            "{stream_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tts_edge_and_pcm_alias_serve_cached_audio_and_validate_params() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache_dir = std::env::temp_dir().join(format!("deck-web-tts-test-{unique}"));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let voice = "zh-CN-XiaoxiaoNeural";
+        let text = "hello";
+        let key = tts_cache::cache_key(voice, text);
+        let fake_pcm = vec![0x11u8, 0x22, 0x33, 0x44];
+        std::fs::write(cache_dir.join(format!("{key}.pcm")), &fake_pcm).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.tts.edge_cache_dir = Some(cache_dir.to_string_lossy().into_owned());
+        cfg.tts.edge_voice = Some(voice.into());
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(state);
+
+        for path in ["/api/tts/edge?text=hello", "/api/tts/pcm?text=hello"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get("x-tts-cache").unwrap(),
+                "hit"
+            );
+            assert_eq!(
+                resp.headers().get("x-tts-sample-rate").unwrap(),
+                "24000"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+            assert_eq!(bytes.as_ref(), fake_pcm.as_slice());
+        }
+
+        let bad_voice = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tts/edge?text=hello&voice=..%2Fbad")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_voice.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

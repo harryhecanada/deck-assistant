@@ -11,8 +11,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 pub use adapters::{
-    build_default_registry, HermesGatewayHarness, HomeAssistantHarness, OpenAiCompatHarness,
-    StdioCliHarness,
+    build_default_registry, HermesGatewayHarness, HomeAssistantHarness, OllamaHarness,
+    OpenAiCompatHarness, StdioCliHarness,
 };
 
 #[derive(Debug, Error)]
@@ -207,6 +207,7 @@ pub fn harness_kind_key(kind: HarnessKind) -> &'static str {
     match kind {
         HarnessKind::StdioCli => "stdio_cli",
         HarnessKind::OpenAiCompat => "openai_compat",
+        HarnessKind::Ollama => "ollama",
         HarnessKind::HomeAssistant => "home_assistant",
         HarnessKind::HermesGateway => "hermes_gateway",
     }
@@ -283,6 +284,7 @@ mod tests {
             vec![
                 "hermes_gateway",
                 "home_assistant",
+                "ollama",
                 "openai_compat",
                 "stdio_cli"
             ]

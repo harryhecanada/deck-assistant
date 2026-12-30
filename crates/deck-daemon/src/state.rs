@@ -45,6 +45,16 @@ pub enum WsMessage {
     TimerRinging {
         timer: Timer,
     },
+    VoiceEvent {
+        event: String,
+        ts: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brightness_pct: Option<u8>,
+    },
 }
 
 pub struct HubState {
@@ -158,6 +168,7 @@ pub struct AppState {
     pub tts_cfg: TtsConfig,
     pub tts_gen: AtomicU64,
     pub tts_cancel: Notify,
+    pub screen_power: Arc<hardware::ScreenPowerManager>,
 }
 
 impl AppState {
@@ -225,6 +236,12 @@ impl AppState {
             .clone()
             .filter(|s| !s.trim().is_empty());
 
+        let screen_power = Arc::new(hardware::ScreenPowerManager::new(
+            cfg.display.clone(),
+            hardware_enabled,
+            ws_tx.clone(),
+        ));
+
         Arc::new(Self {
             hub: RwLock::new(hub),
             started_at: Instant::now(),
@@ -244,6 +261,7 @@ impl AppState {
             tts_cfg: cfg.tts.clone(),
             tts_gen: AtomicU64::new(0),
             tts_cancel: Notify::new(),
+            screen_power,
         })
     }
 
@@ -686,6 +704,13 @@ pub fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+pub fn unix_now_f64() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
 }
 
 fn demo_alarms() -> Vec<Alarm> {

@@ -30,6 +30,8 @@ pub struct AppConfig {
     pub training: TrainingConfig,
     #[serde(default)]
     pub tts: TtsConfig,
+    #[serde(default)]
+    pub display: DisplayConfig,
 }
 
 impl Default for AppConfig {
@@ -44,6 +46,7 @@ impl Default for AppConfig {
             home_assistant: HomeAssistantConfig::default(),
             training: TrainingConfig::default(),
             tts: TtsConfig::default(),
+            display: DisplayConfig::default(),
         }
     }
 }
@@ -130,6 +133,7 @@ impl Default for WakeConfig {
 pub enum HarnessKind {
     StdioCli,
     OpenAiCompat,
+    Ollama,
     HomeAssistant,
     HermesGateway,
 }
@@ -153,6 +157,9 @@ struct RawHarnessConfig {
     model: Option<String>,
     api_key_env: Option<String>,
     system_prompt: Option<String>,
+    max_history_turns: Option<usize>,
+    think: Option<bool>,
+    keep_alive: Option<String>,
     fast_turn_timeout_ms: u64,
     background_delegation: bool,
     hermes_home: Option<String>,
@@ -173,6 +180,9 @@ impl Default for RawHarnessConfig {
             model: d.model,
             api_key_env: d.api_key_env,
             system_prompt: d.system_prompt,
+            max_history_turns: d.max_history_turns,
+            think: d.think,
+            keep_alive: d.keep_alive,
             fast_turn_timeout_ms: d.fast_turn_timeout_ms,
             background_delegation: d.background_delegation,
             hermes_home: d.hermes_home,
@@ -210,6 +220,9 @@ impl TryFrom<RawHarnessConfig> for HarnessConfig {
             model: raw.model,
             api_key_env: raw.api_key_env,
             system_prompt: raw.system_prompt,
+            max_history_turns: raw.max_history_turns,
+            think: raw.think,
+            keep_alive: raw.keep_alive,
             fast_turn_timeout_ms: raw.fast_turn_timeout_ms,
             background_delegation: raw.background_delegation,
             hermes_home: raw.hermes_home,
@@ -232,6 +245,12 @@ pub struct HarnessConfig {
     pub model: Option<String>,
     pub api_key_env: Option<String>,
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub max_history_turns: Option<usize>,
+    #[serde(default)]
+    pub think: Option<bool>,
+    #[serde(default)]
+    pub keep_alive: Option<String>,
     pub fast_turn_timeout_ms: u64,
     pub background_delegation: bool,
     #[serde(default)]
@@ -264,6 +283,9 @@ impl Default for HarnessConfig {
             model: None,
             api_key_env: None,
             system_prompt: None,
+            max_history_turns: None,
+            think: None,
+            keep_alive: None,
             fast_turn_timeout_ms: 2500,
             background_delegation: true,
             hermes_home: None,
@@ -347,6 +369,38 @@ pub struct TtsConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub ack_delay_ms: Option<u64>,
+    #[serde(default)]
+    pub edge_tts_bin: Option<String>,
+    #[serde(default)]
+    pub edge_voice: Option<String>,
+    #[serde(default)]
+    pub edge_cache_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DisplayConfig {
+    pub enabled: bool,
+    pub idle_blackout_secs: u64,
+    pub day_brightness_pct: u8,
+    pub night_brightness_pct: u8,
+    pub day_start_hour: u8,
+    pub night_start_hour: u8,
+    pub touch_file: Option<String>,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_blackout_secs: 60,
+            day_brightness_pct: 35,
+            night_brightness_pct: 10,
+            day_start_hour: 6,
+            night_start_hour: 21,
+            touch_file: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -438,5 +492,61 @@ surface = "voice-live"
         );
 
         assert!(AppConfig::from_toml_str("[harness]\nkind = []\n").is_err());
+    }
+
+    #[test]
+    fn parses_ollama_harness_and_display_config() {
+        let raw = r#"
+[harness]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434"
+model = "Spark-X2.6-4B-GGUF:Q4_K_M"
+system_prompt = "Be concise."
+max_history_turns = 8
+think = false
+keep_alive = "-1"
+
+[display]
+enabled = true
+idle_blackout_secs = 45
+day_brightness_pct = 40
+night_brightness_pct = 12
+day_start_hour = 7
+night_start_hour = 22
+touch_file = "/run/user/1000/huahua-touch"
+"#;
+        let cfg = AppConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.harness.kind, HarnessKind::Ollama);
+        assert_eq!(
+            cfg.harness.base_url.as_deref(),
+            Some("http://127.0.0.1:11434")
+        );
+        assert_eq!(
+            cfg.harness.model.as_deref(),
+            Some("Spark-X2.6-4B-GGUF:Q4_K_M")
+        );
+        assert_eq!(cfg.harness.max_history_turns, Some(8));
+        assert_eq!(cfg.harness.think, Some(false));
+        assert_eq!(cfg.harness.keep_alive.as_deref(), Some("-1"));
+
+        assert!(cfg.display.enabled);
+        assert_eq!(cfg.display.idle_blackout_secs, 45);
+        assert_eq!(cfg.display.day_brightness_pct, 40);
+        assert_eq!(cfg.display.night_brightness_pct, 12);
+        assert_eq!(cfg.display.day_start_hour, 7);
+        assert_eq!(cfg.display.night_start_hour, 22);
+        assert_eq!(
+            cfg.display.touch_file.as_deref(),
+            Some("/run/user/1000/huahua-touch")
+        );
+
+        let defaults = AppConfig::default();
+        assert!(!defaults.display.enabled);
+        assert_eq!(defaults.display.idle_blackout_secs, 60);
+        assert_eq!(defaults.display.day_brightness_pct, 35);
+        assert_eq!(defaults.display.night_brightness_pct, 10);
+        assert_eq!(defaults.display.day_start_hour, 6);
+        assert_eq!(defaults.display.night_start_hour, 21);
+        assert_eq!(defaults.display.touch_file, None);
     }
 }

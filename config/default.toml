@@ -33,10 +33,35 @@ background_delegation = true
 # model = "default"
 # api_key_env = "OPENAI_API_KEY"
 #
+# For native Ollama (/api/chat with think: false, keep_alive: -1, sliding history):
+# kind = "ollama"
+# base_url = "http://127.0.0.1:11434"
+# model = "Spark-X2.6-4B-GGUF:Q4_K_M"
+# system_prompt = "You are a concise spoken voice assistant."
+# max_history_turns = 8
+# think = false
+# keep_alive = "-1"
+#
 # For Home Assistant Assist:
 # kind = "home_assistant"
 # base_url = "http://homeassistant.local:8123"
 # api_key_env = "HA_TOKEN"
+
+[display]
+# Optional idle blackout / day-night brightness manager (disabled by default)
+enabled = false
+idle_blackout_secs = 60
+day_brightness_pct = 35
+night_brightness_pct = 10
+day_start_hour = 6
+night_start_hour = 21
+# touch_file = "/run/user/<uid>/huahua-touch"
+
+[tts]
+# Optional edge-tts HTTP cache endpoint: GET /api/tts/edge?text=...&voice=... (alias /api/tts/pcm)
+# edge_tts_bin = "/home/<user>/.local/share/deck-assistant/tts-venv/bin/edge-tts"
+# edge_voice = "zh-CN-XiaoxiaoNeural"
+# edge_cache_dir = "/home/<user>/.cache/deck-tts"
 
 [session]
 # Optional session-switching integration (only used on SteamOS / gamescope setups)

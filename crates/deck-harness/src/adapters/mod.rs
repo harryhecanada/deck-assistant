@@ -1,5 +1,6 @@
 pub mod hermes_gateway;
 pub mod home_assistant;
+pub mod ollama;
 pub mod openai_compat;
 pub mod stdio_cli;
 
@@ -9,6 +10,7 @@ use crate::{HarnessError, HarnessRegistry};
 
 pub use hermes_gateway::HermesGatewayHarness;
 pub use home_assistant::HomeAssistantHarness;
+pub use ollama::OllamaHarness;
 pub use openai_compat::OpenAiCompatHarness;
 pub use stdio_cli::StdioCliHarness;
 
@@ -42,13 +44,22 @@ pub fn build_default_registry() -> HarnessRegistry {
                 .api_key_env
                 .as_deref()
                 .and_then(|k| std::env::var(k).ok());
-            Ok(Box::new(OpenAiCompatHarness::new(
+            let mut adapter = OpenAiCompatHarness::new(
                 base_url,
                 model,
                 api_key,
                 cfg.system_prompt.clone(),
-            )))
+            );
+            if let Some(max_turns) = cfg.max_history_turns {
+                adapter = adapter.with_max_history_turns(max_turns);
+            }
+            Ok(Box::new(adapter))
         }),
+    );
+
+    registry.register(
+        "ollama",
+        Arc::new(|cfg| Ok(Box::new(OllamaHarness::from_config(cfg)?))),
     );
 
     registry.register(

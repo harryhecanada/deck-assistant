@@ -4,6 +4,7 @@ mod hardware;
 mod ipc;
 mod smarthome;
 mod state;
+mod tts_cache;
 mod web;
 
 use std::path::PathBuf;
@@ -12,8 +13,8 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use deck_core::AppConfig;
-use deck_harness::build_harness;
+use deck_core::{AppConfig, HarnessKind};
+use deck_harness::{build_harness, OllamaHarness};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info, warn};
@@ -53,8 +54,21 @@ async fn main() -> Result<()> {
     }
 
     let harness = build_harness(&cfg.harness)?;
+    if cfg.harness.effective_kinds().contains(&HarnessKind::Ollama) {
+        if let Ok(ollama) = OllamaHarness::from_config(&cfg.harness) {
+            tokio::spawn(async move {
+                match ollama.warmup().await {
+                    Ok(()) => info!("ollama model warmup succeeded"),
+                    Err(err) => warn!(error = %err, "ollama model warmup failed"),
+                }
+            });
+        }
+    }
     let state = AppState::new(&cfg, harness, true);
     state.refresh_ambient_light().await;
+    if cfg.display.enabled {
+        Arc::clone(&state.screen_power).spawn_loop();
+    }
 
     let lux_state = Arc::clone(&state);
     tokio::spawn(async move {
