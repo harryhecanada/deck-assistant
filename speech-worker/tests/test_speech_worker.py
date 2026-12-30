@@ -1666,8 +1666,6 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
 
                 def write(self, data: bytes) -> int:
                     all_slices.append(bytes(data))
-                    if len(all_slices) == 1:
-                        first_slice_written.set()
                     return len(data)
 
                 def flush(self) -> None:
@@ -1724,6 +1722,7 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
                     n = orig_write(self_stdin, data)
                     if len(all_slices) == 1:
                         speaker.pause()
+                        first_slice_written.set()
                     return n
 
                 with mock.patch.object(_SlowStdin, "write", write_and_pause):
@@ -1792,6 +1791,7 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
                 self.calls.append("stop")
 
             def cursor_snapshot(self) -> dict[str, object]:
+                self.calls.append("snapshot")
                 return {
                     "timestamp": 99.0,
                     "turn_id": "t7",
@@ -1833,7 +1833,7 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
 
         self.assertEqual(res, "barge_in")
         self.assertTrue(cancel.cancelled)
-        self.assertEqual(speaker.calls, ["pause", "stop"])
+        self.assertEqual(speaker.calls, ["pause", "snapshot", "stop"])
         self.assertEqual([k for k, _ in controls], ["barge_in_suspect", "playback_cursor", "cancel_generation"])
         self.assertEqual(controls[0][1]["turn_id"], "t7")
         self.assertAlmostEqual(float(controls[0][1]["rms"]), 0.25, places=4)
@@ -1888,7 +1888,7 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
             )
         self.assertEqual(res2, "barge_in")
         self.assertTrue(cancel2.cancelled)
-        self.assertEqual(speaker2.calls, ["stop"])
+        self.assertEqual(speaker2.calls, ["pause", "snapshot", "stop"])
         self.assertEqual([k for k, _ in controls], ["playback_cursor", "cancel_generation"])
 
         # barge_chunks == 1 emits suspect and confirms on the first loud chunk.
@@ -1911,7 +1911,7 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
                 turn_id="t9",
             )
         self.assertEqual(res3, "barge_in")
-        self.assertEqual(speaker3.calls, ["pause", "stop"])
+        self.assertEqual(speaker3.calls, ["pause", "snapshot", "stop"])
         self.assertEqual([k for k, _ in controls], ["barge_in_suspect", "playback_cursor", "cancel_generation"])
 
     def test_wait_with_barge_in_false_interruption_recovery_and_exit_resume(self) -> None:
@@ -2048,6 +2048,31 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
         )
         self.assertEqual(pushed_only, [])
         self.assertEqual(reply_only, "[NO_REPLY]")
+
+        for raw_punct in ("[NO_REPLY].", "。[NO_REPLY]。"):
+            with self.subTest(raw_punct=raw_punct, mode="clause"):
+                pushed_c, reply_c = _run_with_sse(
+                    [
+                        b"event: clause\n",
+                        f'data: {json.dumps({"clause": raw_punct}, ensure_ascii=False)}\n'.encode("utf-8"),
+                        b"\n",
+                        b"event: done\n",
+                        f'data: {json.dumps({"reply": raw_punct}, ensure_ascii=False)}\n'.encode("utf-8"),
+                        b"\n",
+                    ]
+                )
+                self.assertEqual(pushed_c, [])
+                self.assertEqual(reply_c, raw_punct)
+            with self.subTest(raw_punct=raw_punct, mode="done"):
+                pushed_d, reply_d = _run_with_sse(
+                    [
+                        b"event: done\n",
+                        f'data: {json.dumps({"reply": raw_punct}, ensure_ascii=False)}\n'.encode("utf-8"),
+                        b"\n",
+                    ]
+                )
+                self.assertEqual(pushed_d, [])
+                self.assertEqual(reply_d, raw_punct)
 
     def test_run_turn_no_reply_and_barge_in_events(self) -> None:
         events_log: list[tuple[str, dict[str, object]]] = []

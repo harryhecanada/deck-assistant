@@ -1691,6 +1691,8 @@ def stream_daemon_turn(
                     if first_tok_ts is None:
                         first_tok_ts = time.monotonic()
                     clauses_seen.append(clause)
+                    if is_no_reply(clause):
+                        continue
                     tts_clause = strip_no_reply_token(clause)
                     if tts_clause:
                         clause_q.put(tts_clause)
@@ -1700,7 +1702,7 @@ def stream_daemon_turn(
                 reply = str(payload.get("reply") or "").strip()
                 if not reply:
                     reply = ("".join(deltas) or "".join(clauses_seen)).strip()
-                if not clauses_seen and reply:
+                if not clauses_seen and reply and not is_no_reply(reply):
                     tts_reply = strip_no_reply_token(reply)
                     if tts_reply:
                         clause_q.put(tts_reply)
@@ -2285,7 +2287,6 @@ class StreamingSpeaker:
         threading.Thread(target=_run, daemon=True).start()
 
     def stop(self) -> None:
-        self._paused_ev.clear()
         with self._lock:
             self.stop_ev.set()
             if self._cancel_ev is not None:
@@ -2295,17 +2296,18 @@ class StreamingSpeaker:
                     self.proc.terminate()
                 except Exception:
                     pass
+        self._paused_ev.clear()
         self._flag.unlink(missing_ok=True)
         self.speaking_ev.clear()
 
     def start_stream(self, clause_q: queue.Queue[str | None]) -> threading.Thread:
-        self._paused_ev.clear()
         with self._lock:
             if self._cancel_ev is not None:
                 self._cancel_ev.set()
             cancel_ev = threading.Event()
             self._cancel_ev = cancel_ev
             self.stop_ev.clear()
+        self._paused_ev.clear()
         self.first_audio_ts = None
         self.done_ts = None
         audio_q: queue.Queue[tuple[bytes, int, str, str, float] | None] = queue.Queue(
@@ -2406,8 +2408,11 @@ class StreamingSpeaker:
                         )
                     assert p.stdin is not None
                     slice_bytes = max(2, (sr // 50) * 2)
+                    if cancel_ev.is_set():
+                        break
                     with self._cursor_lock:
-                        self._cursor_segments.append((text, len(pcm)))
+                        if not cancel_ev.is_set():
+                            self._cursor_segments.append((text, len(pcm)))
                     for offset in range(0, len(pcm), slice_bytes):
                         if cancel_ev.is_set():
                             break
@@ -2419,7 +2424,8 @@ class StreamingSpeaker:
                         p.stdin.write(chunk)
                         p.stdin.flush()
                         with self._cursor_lock:
-                            self._cursor_written_bytes += len(chunk)
+                            if not cancel_ev.is_set():
+                                self._cursor_written_bytes += len(chunk)
                 self._close_pacat(p, drain=True, cancel_ev=cancel_ev)
                 p = None
             except Exception as exc:
@@ -2931,6 +2937,8 @@ def wait_with_barge_in(
     suspect_since: float | None = None
 
     def _confirm_barge_in() -> str:
+        if suspect_since is None:
+            speaker.pause()
         if cancel is not None:
             cancel.cancel()
         if events is not None:
