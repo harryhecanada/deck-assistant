@@ -158,8 +158,13 @@ class TestHybridRouting(unittest.TestCase):
 
 class TestBargeInAndWsTransitions(unittest.TestCase):
     def test_barge_in_defaults(self) -> None:
-        self.assertEqual(sw.BARGE_IN_RMS, 0.09)
+        self.assertEqual(sw.BARGE_IN_RMS, 0.033)
         self.assertEqual(sw.BARGE_IN_CHUNKS, 12)
+
+    def test_barge_in_params_curve_recalibrated(self) -> None:
+        self.assertAlmostEqual(float(sw.barge_in_params_from_sensitivity(0)["barge_in_rms"]), 0.060, places=6)
+        self.assertAlmostEqual(float(sw.barge_in_params_from_sensitivity(50)["barge_in_rms"]), 0.033, places=6)
+        self.assertAlmostEqual(float(sw.barge_in_params_from_sensitivity(100)["barge_in_rms"]), 0.006, places=6)
 
     def test_initial_listening_snapshot_does_not_trigger(self) -> None:
         self.assertFalse(sw.should_trigger_external_listen(None, "listening"))
@@ -1149,7 +1154,7 @@ class TestAudioSettingsSuite(unittest.TestCase):
         self.assertAlmostEqual(float(updated["params"]["wake"]["loose_threshold"]), 0.015, places=6)
         self.assertAlmostEqual(float(updated["params"]["wake"]["loose_score"]), 4.0, places=6)
         self.assertFalse(updated["params"]["barge_in"]["enabled"])
-        self.assertAlmostEqual(float(updated["params"]["barge_in"]["barge_in_rms"]), 0.16, places=6)
+        self.assertAlmostEqual(float(updated["params"]["barge_in"]["barge_in_rms"]), 0.060, places=6)
         self.assertEqual(updated["params"]["barge_in"]["barge_in_chunks"], 20)
         self.assertEqual(updated["params"]["follow_up_window_secs"], 10)
         self.assertEqual(updated["settings"]["asr_hotwords"], ["花花", "开灯", "台灯"])
@@ -1989,6 +1994,70 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
         self.assertIsNone(res_dead)
         self.assertEqual(cancelled, [True])
         self.assertEqual(speaker_dead.calls, ["stop", "resume"])
+
+    def test_wait_with_barge_in_preserves_preroll_chunks(self) -> None:
+        sw.apply_audio_settings(
+            {"params": {"barge_in": {"enabled": True, "barge_in_rms": 0.030, "barge_in_chunks": 3}}}
+        )
+
+        class _PrerollMic:
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                self._frames = iter(frames)
+                self.pushed: list[np.ndarray] = []
+
+            def push_preroll(self, chunks: list[np.ndarray]) -> None:
+                self.pushed = list(chunks)
+
+            def read(self) -> np.ndarray | None:
+                return next(self._frames, None)
+
+        class _AliveThread:
+            def is_alive(self) -> bool:
+                return True
+
+        class _SpySpeaker:
+            def pause(self) -> None:
+                pass
+
+            def resume(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+            def cursor_snapshot(self) -> dict[str, object]:
+                return {}
+
+        guard = [np.zeros(320, dtype=np.float32)] * 3
+        quiet_pre = [np.full(320, 0.005 * i, dtype=np.float32) for i in range(1, 3)]
+        loud = [np.full(320, 0.040 + 0.005 * i, dtype=np.float32) for i in range(3)]
+        mic = _PrerollMic(guard + quiet_pre + loud)
+
+        import itertools
+        clock = itertools.count(1.0, 0.1)
+        with mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock)):
+            res = sw.wait_with_barge_in(
+                mic,
+                None,
+                None,
+                _SpySpeaker(),
+                _AliveThread(),
+                suspect_chunks=2,
+                confirm_window_secs=0.40,
+            )
+
+        self.assertEqual(res, "barge_in")
+        self.assertEqual(len(mic.pushed), 5)
+        for got, exp in zip(mic.pushed, quiet_pre + loud):
+            self.assertTrue(np.array_equal(got, exp))
+
+        # Verify real Mic.push_preroll prepends and Mic.read() drains in order.
+        real_mic = sw.Mic()
+        real_mic.push_preroll([quiet_pre[1], loud[0]])
+        real_mic.push_preroll([quiet_pre[0]])
+        self.assertTrue(np.array_equal(real_mic.read(), quiet_pre[0]))
+        self.assertTrue(np.array_equal(real_mic.read(), quiet_pre[1]))
+        self.assertTrue(np.array_equal(real_mic.read(), loud[0]))
 
     def test_stream_daemon_turn_strips_no_reply_and_skips_empty_clause(self) -> None:
         def _run_with_sse(sse_lines: list[bytes]) -> tuple[list[str], str]:

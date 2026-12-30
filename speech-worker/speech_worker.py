@@ -11,6 +11,7 @@ at `127.0.0.1:8930`.
 from __future__ import annotations
 
 import base64
+import collections
 import hashlib
 import http.client
 import json
@@ -138,7 +139,7 @@ _DUALMIC_PROB_RE = re.compile(r"\bprob=([0-9]+(?:\.[0-9]+)?)")
 ACK_TEXT = "在"
 ACK_GUARD_SECS = 0.35
 SPEECH_RMS_THRESHOLD = 0.005
-BARGE_IN_RMS = float(os.environ.get("DECK_BARGE_IN_RMS", "0.09"))
+BARGE_IN_RMS = float(os.environ.get("DECK_BARGE_IN_RMS", "0.033"))
 BARGE_IN_CHUNKS = int(os.environ.get("DECK_BARGE_IN_CHUNKS", "12"))  # 240 ms sustained speech
 BARGE_IN_SUSPECT_CHUNKS = int(os.environ.get("DECK_BARGE_IN_SUSPECT_CHUNKS", "3"))  # ~60 ms @ 20 ms chunks
 BARGE_IN_CONFIRM_WINDOW_SECS = float(os.environ.get("DECK_BARGE_IN_CONFIRM_WINDOW_SECS", "0.40"))
@@ -333,7 +334,7 @@ def barge_in_params_from_sensitivity(pct: float, enabled: bool = True) -> dict[s
     return {
         "enabled": bool(enabled),
         "sensitivity_pct": clamped,
-        "barge_in_rms": 0.16 - 0.12 * s,
+        "barge_in_rms": 0.060 - 0.054 * s,
         "barge_in_chunks": _round_half_up(20.0 - 14.0 * s),
     }
 
@@ -2634,6 +2635,15 @@ class StreamingSpeaker:
 class Mic:
     def __init__(self) -> None:
         self.proc: subprocess.Popen | None = None
+        self._preroll: collections.deque[np.ndarray] = collections.deque()
+
+    def push_preroll(self, chunks: Iterable[np.ndarray]) -> None:
+        if not chunks:
+            return
+        new_q = collections.deque(chunks)
+        if self._preroll:
+            new_q.extend(self._preroll)
+        self._preroll = new_q
 
     def open(self) -> None:
         cmd = [
@@ -2653,6 +2663,7 @@ class Mic:
         self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def close(self) -> None:
+        self._preroll.clear()
         if self.proc:
             try:
                 self.proc.terminate()
@@ -2662,6 +2673,8 @@ class Mic:
             self.proc = None
 
     def read(self) -> np.ndarray | None:
+        if self._preroll:
+            return self._preroll.popleft()
         assert self.proc is not None and self.proc.stdout is not None
         buf = bytearray()
         while len(buf) < CHUNK_BYTES:
@@ -3170,8 +3183,11 @@ def wait_with_barge_in(
     t0 = time.monotonic()
     loud_streak = 0
     suspect_since: float | None = None
+    preroll: collections.deque[np.ndarray] = collections.deque(maxlen=32)
 
     def _confirm_barge_in() -> str:
+        if preroll and hasattr(mic, "push_preroll"):
+            mic.push_preroll(list(preroll))
         if suspect_since is None:
             speaker.pause()
         if cancel is not None:
@@ -3205,12 +3221,14 @@ def wait_with_barge_in(
         barge_cfg = get_live_audio_settings()["params"]["barge_in"]
         if not barge_cfg["enabled"]:
             loud_streak = 0
+            preroll.clear()
             if suspect_since is not None:
                 speaker.resume()
                 suspect_since = None
             if kws is not None and kstream is not None:
                 kws.reset_stream(kstream)
             continue
+        preroll.append(arr)
         barge_rms = float(barge_cfg["barge_in_rms"])
         barge_chunks = max(1, int(barge_cfg["barge_in_chunks"]))
         eff_suspect = max(
