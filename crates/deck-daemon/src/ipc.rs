@@ -130,6 +130,19 @@ async fn process_request(req: IpcRequest, state: &Arc<AppState>) -> IpcResponse 
                             HarnessEvent::ToolCall { name, args } => {
                                 chunks.push(format!("[tool:{name} {args}]"));
                             }
+                            HarnessEvent::ApprovalRequest(req) => {
+                                tracing::debug!(
+                                    request_id = %req.request_id,
+                                    command = %req.command,
+                                    "ignoring approval request on ipc turn"
+                                );
+                            }
+                            HarnessEvent::ApprovalCancelled { request_id } => {
+                                tracing::debug!(
+                                    request_id = %request_id,
+                                    "ignoring approval cancelled on ipc turn"
+                                );
+                            }
                             HarnessEvent::Done => break,
                             HarnessEvent::Error(msg) => {
                                 err_msg = Some(msg);

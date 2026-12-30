@@ -32,10 +32,29 @@ pub enum HarnessError {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub command: String,
+    pub description: String,
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<String>,
+    #[serde(default)]
+    pub smart_denied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessEvent {
     Delta(String),
     ToolCall { name: String, args: Value },
+    ApprovalRequest(ApprovalRequest),
+    ApprovalCancelled { request_id: String },
     Done,
     Error(String),
 }
@@ -94,6 +113,24 @@ pub trait AgentHarness: Send + Sync {
 
     fn as_session_harness(&self) -> Option<&dyn SessionHarness> {
         None
+    }
+
+    async fn ack_approval(&self, _session_id: &str, _request_id: &str) -> Result<bool, HarnessError> {
+        Err(HarnessError::Protocol(
+            "approvals not supported by harness".into(),
+        ))
+    }
+
+    async fn respond_approval(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _choice: &str,
+        _reason: Option<&str>,
+    ) -> Result<usize, HarnessError> {
+        Err(HarnessError::Protocol(
+            "approvals not supported by harness".into(),
+        ))
     }
 }
 

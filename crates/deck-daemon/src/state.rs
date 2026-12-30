@@ -14,7 +14,7 @@ use deck_core::{
     TrainingStatus, TtsConfig, UiSnapshot, VadSensitivityParams, API_VERSION,
     DEFAULT_ACTIVE_WINDOW_SECS,
 };
-use deck_harness::AgentHarness;
+use deck_harness::{AgentHarness, ApprovalRequest};
 use deck_session::detect_current_session;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -25,6 +25,43 @@ use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 use crate::hardware;
 use crate::hs_services::HsServicesClient;
 use crate::voice_feedback::VoiceFeedbackRuntime;
+
+const MAX_PENDING_APPROVALS: usize = 32;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PendingApproval {
+    pub request_id: String,
+    pub session_id: String,
+    pub command: String,
+    pub description: String,
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<String>,
+    #[serde(default)]
+    pub smart_denied: bool,
+    pub ts: f64,
+}
+
+impl PendingApproval {
+    pub fn from_request(req: ApprovalRequest, ts: f64) -> Self {
+        Self {
+            request_id: req.request_id,
+            session_id: req.session_id,
+            command: req.command,
+            description: req.description,
+            choices: req.choices,
+            tool_name: req.tool_name,
+            kind: req.kind,
+            risk: req.risk,
+            smart_denied: req.smart_denied,
+            ts,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -89,6 +126,15 @@ pub enum WsMessage {
         cue: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         next_delay_ms: Option<u64>,
+    },
+    ApprovalRequest {
+        approval: PendingApproval,
+    },
+    ApprovalResolved {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<String>,
+        resolved: usize,
     },
 }
 
@@ -337,6 +383,7 @@ pub struct AppState {
     pub control_tx: mpsc::UnboundedSender<ControlFrame>,
     pub hs_services: Arc<HsServicesClient>,
     pub voice_feedback: Arc<VoiceFeedbackRuntime>,
+    pub pending_approvals: RwLock<Vec<PendingApproval>>,
 }
 
 impl AppState {
@@ -460,7 +507,24 @@ impl AppState {
             control_tx,
             hs_services: Arc::new(HsServicesClient::from_env()),
             voice_feedback: crate::voice_feedback::new_shared_default(),
+            pending_approvals: RwLock::new(Vec::new()),
         })
+    }
+
+    pub async fn upsert_pending_approval(&self, approval: PendingApproval) {
+        let mut pending = self.pending_approvals.write().await;
+        pending.retain(|item| item.request_id != approval.request_id);
+        pending.push(approval);
+        if pending.len() > MAX_PENDING_APPROVALS {
+            let overflow = pending.len() - MAX_PENDING_APPROVALS;
+            pending.drain(0..overflow);
+        }
+    }
+
+    pub async fn remove_pending_approval(&self, request_id: &str) -> Option<PendingApproval> {
+        let mut pending = self.pending_approvals.write().await;
+        let idx = pending.iter().position(|item| item.request_id == request_id)?;
+        Some(pending.remove(idx))
     }
 
     pub async fn training_status(&self) -> TrainingStatus {

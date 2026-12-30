@@ -245,7 +245,9 @@ impl AgentHarness for OllamaHarness {
                                     HarnessEvent::Delta(d) => assistant_reply.push_str(d),
                                     HarnessEvent::Done => sent_done = true,
                                     HarnessEvent::Error(_) => had_error = true,
-                                    HarnessEvent::ToolCall { .. } => {}
+                                    HarnessEvent::ToolCall { .. }
+                                    | HarnessEvent::ApprovalRequest(_)
+                                    | HarnessEvent::ApprovalCancelled { .. } => {}
                                 }
                                 if tx.send(ev).await.is_err() {
                                     return;
@@ -266,7 +268,9 @@ impl AgentHarness for OllamaHarness {
                         HarnessEvent::Delta(d) => assistant_reply.push_str(d),
                         HarnessEvent::Done => sent_done = true,
                         HarnessEvent::Error(_) => had_error = true,
-                        HarnessEvent::ToolCall { .. } => {}
+                        HarnessEvent::ToolCall { .. }
+                        | HarnessEvent::ApprovalRequest(_)
+                        | HarnessEvent::ApprovalCancelled { .. } => {}
                     }
                     if tx.send(ev).await.is_err() {
                         return;

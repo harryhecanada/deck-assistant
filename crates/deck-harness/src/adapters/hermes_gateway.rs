@@ -15,13 +15,14 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::{
-    AgentHarness, HarnessCapabilities, HarnessError, HarnessEvent, SessionCreateOpts,
-    SessionHarness, SessionInfo, TurnIntent, TurnRequest,
+    AgentHarness, ApprovalRequest, HarnessCapabilities, HarnessError, HarnessEvent,
+    SessionCreateOpts, SessionHarness, SessionInfo, TurnIntent, TurnRequest,
 };
 
 const DEFAULT_SESSION_IDLE_SECS: u64 = 900;
 const GATEWAY_SUBPROTOCOL: &str = "hermes-gateway-v1";
 const TICKET_SUBPROTOCOL_PREFIX: &str = "hermes-gateway-ticket.";
+const VALID_APPROVAL_CHOICES: &[&str] = &["once", "session", "always", "deny"];
 
 static INPUT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -160,28 +161,155 @@ impl HermesGatewayHarness {
         }
     }
 
+    pub fn build_approval_received_request(id: u64, session_id: &str, request_id: &str) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "approval.received",
+            "params": {
+                "session_id": session_id,
+                "request_id": request_id,
+            }
+        })
+    }
+
+    pub fn build_approval_respond_request(
+        id: u64,
+        session_id: &str,
+        request_id: &str,
+        choice: &str,
+        reason: Option<&str>,
+    ) -> Result<Value, HarnessError> {
+        if !VALID_APPROVAL_CHOICES.contains(&choice) {
+            return Err(HarnessError::Protocol(format!(
+                "invalid approval choice: {choice}"
+            )));
+        }
+        let mut params = json!({
+            "session_id": session_id,
+            "request_id": request_id,
+            "choice": choice,
+        });
+        if let Some(reason_text) = reason {
+            params
+                .as_object_mut()
+                .expect("object")
+                .insert("reason".into(), json!(reason_text));
+        }
+        Ok(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "approval.respond",
+            "params": params,
+        }))
+    }
+
+    fn parse_approval_request(
+        payload: Option<&Value>,
+        session_id: &str,
+    ) -> Option<ApprovalRequest> {
+        let p = payload?;
+        let request_id = p
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let command = p
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let description = p
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut choices: Vec<String> = p
+            .get("choices")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Safety fallback: if Hermes omits choices, only allow single-use approval or denial.
+        if choices.is_empty() {
+            choices = vec!["once".into(), "deny".into()];
+        }
+        let tool_name = p.get("tool_name").and_then(Value::as_str).map(String::from);
+        let kind = p.get("kind").and_then(Value::as_str).map(String::from);
+        let risk = p.get("risk").and_then(Value::as_str).map(String::from);
+        let smart_denied = p
+            .get("smart_denied")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let resolved_session_id = p
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(session_id)
+            .to_string();
+
+        Some(ApprovalRequest {
+            request_id,
+            session_id: resolved_session_id,
+            command,
+            description,
+            choices,
+            tool_name,
+            kind,
+            risk,
+            smart_denied,
+        })
+    }
+
     fn extract_event_fields<'a>(
         frame: &'a Value,
     ) -> Option<(&'a str, Option<&'a str>, Option<&'a Value>)> {
-        if frame.get("method").and_then(Value::as_str) == Some("event") {
-            let params = frame.get("params")?;
-            let event_name = params.get("type").or_else(|| params.get("event")).and_then(Value::as_str)?;
-            let session_id = params.get("session_id").and_then(Value::as_str);
-            let payload = params.get("payload").or_else(|| params.get("data"));
-            return Some((event_name, session_id, payload));
+        if let Some(method) = frame.get("method").and_then(Value::as_str) {
+            if method == "event" {
+                let params = frame.get("params")?;
+                let event_name = params
+                    .get("type")
+                    .or_else(|| params.get("event"))
+                    .and_then(Value::as_str)?;
+                let session_id = params.get("session_id").and_then(Value::as_str);
+                let payload = params.get("payload").or_else(|| params.get("data"));
+                return Some((event_name, session_id, payload));
+            }
+            if matches!(method, "approval" | "request.cancel" | "approval.cancelled") {
+                let params = frame.get("params");
+                let session_id = params
+                    .and_then(|p| p.get("session_id"))
+                    .and_then(Value::as_str);
+                return Some((method, session_id, params));
+            }
         }
 
         let event_name = frame
             .get("event")
             .or_else(|| frame.get("type"))
             .and_then(Value::as_str)?;
-        let session_id = frame.get("session_id").and_then(Value::as_str);
         let payload = frame.get("data").or_else(|| frame.get("params"));
+        let session_id = frame
+            .get("session_id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                payload
+                    .and_then(|p| p.get("session_id"))
+                    .and_then(Value::as_str)
+            });
         Some((event_name, session_id, payload))
     }
 
     pub fn parse_gateway_event(frame: &Value) -> Option<HarnessEvent> {
-        let (event_name, _session_id, payload) = Self::extract_event_fields(frame)?;
+        let (event_name, session_id, payload) = Self::extract_event_fields(frame)?;
 
         match event_name {
             "message.delta" => {
@@ -218,6 +346,19 @@ impl HermesGatewayHarness {
                     .unwrap_or("hermes gateway turn error")
                     .to_string();
                 Some(HarnessEvent::Error(msg))
+            }
+            "approval" | "approval.request" => {
+                let req = Self::parse_approval_request(payload, session_id.unwrap_or(""))?;
+                Some(HarnessEvent::ApprovalRequest(req))
+            }
+            "request.cancel" | "approval.cancelled" => {
+                let request_id = payload
+                    .and_then(|p| p.get("request_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?
+                    .to_string();
+                Some(HarnessEvent::ApprovalCancelled { request_id })
             }
             _ => None,
         }
@@ -281,7 +422,16 @@ impl HermesGatewayHarness {
                 out.push(HarnessEvent::Done);
                 out
             }
-            "tool.start" | "turn.error" => Self::parse_gateway_event(frame).into_iter().collect(),
+            "approval" | "approval.request" => {
+                let sid = event_sid.unwrap_or(target_session_id);
+                Self::parse_approval_request(payload, sid)
+                    .map(HarnessEvent::ApprovalRequest)
+                    .into_iter()
+                    .collect()
+            }
+            "tool.start" | "turn.error" | "request.cancel" | "approval.cancelled" => {
+                Self::parse_gateway_event(frame).into_iter().collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -543,6 +693,44 @@ impl AgentHarness for HermesGatewayHarness {
 
     fn as_session_harness(&self) -> Option<&dyn SessionHarness> {
         Some(self)
+    }
+
+    async fn ack_approval(&self, session_id: &str, request_id: &str) -> Result<bool, HarnessError> {
+        let id = INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let req = Self::build_approval_received_request(id, session_id, request_id);
+        let resp = self.control_query(req).await?;
+        if let Some(err) = resp.get("error") {
+            return Err(HarnessError::Protocol(format!(
+                "approval.received failed: {err}"
+            )));
+        }
+        Ok(resp
+            .get("result")
+            .and_then(|r| r.get("acknowledged"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    async fn respond_approval(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        choice: &str,
+        reason: Option<&str>,
+    ) -> Result<usize, HarnessError> {
+        let id = INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let req = Self::build_approval_respond_request(id, session_id, request_id, choice, reason)?;
+        let resp = self.control_query(req).await?;
+        if let Some(err) = resp.get("error") {
+            return Err(HarnessError::Protocol(format!(
+                "approval.respond failed: {err}"
+            )));
+        }
+        Ok(resp
+            .get("result")
+            .and_then(|r| r.get("resolved"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize)
     }
 }
 
@@ -866,5 +1054,166 @@ mod tests {
             vec![HarnessEvent::Delta("final text".into()), HarnessEvent::Done]
         );
         assert!(streamed);
+    }
+
+    #[test]
+    fn parses_approval_request_frames_and_defaults_empty_choices() {
+        let mut streamed = false;
+        let rpc_events = HermesGatewayHarness::parse_gateway_event_for_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "approval",
+                "params": {
+                    "request_id": "req-123",
+                    "command": "systemctl --user restart pipewire",
+                    "description": "Restart audio daemon",
+                    "choices": ["once", "session", "always", "deny"],
+                    "tool_name": "terminal",
+                    "kind": "command",
+                    "risk": "medium",
+                    "smart_denied": false
+                }
+            }),
+            "sid-fallback",
+            &mut streamed,
+        );
+        assert_eq!(
+            rpc_events,
+            vec![HarnessEvent::ApprovalRequest(ApprovalRequest {
+                request_id: "req-123".into(),
+                session_id: "sid-fallback".into(),
+                command: "systemctl --user restart pipewire".into(),
+                description: "Restart audio daemon".into(),
+                choices: vec!["once".into(), "session".into(), "always".into(), "deny".into()],
+                tool_name: Some("terminal".into()),
+                kind: Some("command".into()),
+                risk: Some("medium".into()),
+                smart_denied: false,
+            })]
+        );
+
+        let envelope_events = HermesGatewayHarness::parse_gateway_event_for_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "approval.request",
+                    "session_id": "sid-1",
+                    "payload": {
+                        "request_id": "req-456",
+                        "command": "rm -rf /tmp/foo",
+                        "choices": []
+                    }
+                }
+            }),
+            "sid-1",
+            &mut streamed,
+        );
+        assert_eq!(
+            envelope_events,
+            vec![HarnessEvent::ApprovalRequest(ApprovalRequest {
+                request_id: "req-456".into(),
+                session_id: "sid-1".into(),
+                command: "rm -rf /tmp/foo".into(),
+                description: "".into(),
+                choices: vec!["once".into(), "deny".into()],
+                tool_name: None,
+                kind: None,
+                risk: None,
+                smart_denied: false,
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_approval_cancelled_and_request_cancel_frames() {
+        let mut streamed = false;
+        assert_eq!(
+            HermesGatewayHarness::parse_gateway_event_for_session(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "request.cancel",
+                    "params": { "request_id": "req-123" }
+                }),
+                "sid-1",
+                &mut streamed,
+            ),
+            vec![HarnessEvent::ApprovalCancelled {
+                request_id: "req-123".into()
+            }]
+        );
+        assert_eq!(
+            HermesGatewayHarness::parse_gateway_event(&json!({
+                "event": "approval.cancelled",
+                "data": { "request_id": "req-456" }
+            })),
+            Some(HarnessEvent::ApprovalCancelled {
+                request_id: "req-456".into()
+            })
+        );
+        assert_eq!(
+            HermesGatewayHarness::parse_gateway_event(&json!({
+                "event": "approval.cancelled",
+                "data": { "request_id": "   " }
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_approval_respond_request_and_validates_choice() {
+        let without_reason = HermesGatewayHarness::build_approval_respond_request(
+            7,
+            "sid-1",
+            "req-123",
+            "once",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            without_reason,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "approval.respond",
+                "params": {
+                    "session_id": "sid-1",
+                    "request_id": "req-123",
+                    "choice": "once"
+                }
+            })
+        );
+
+        let with_reason = HermesGatewayHarness::build_approval_respond_request(
+            8,
+            "sid-1",
+            "req-123",
+            "deny",
+            Some("not now"),
+        )
+        .unwrap();
+        assert_eq!(
+            with_reason,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "approval.respond",
+                "params": {
+                    "session_id": "sid-1",
+                    "request_id": "req-123",
+                    "choice": "deny",
+                    "reason": "not now"
+                }
+            })
+        );
+
+        assert!(HermesGatewayHarness::build_approval_respond_request(
+            9,
+            "sid-1",
+            "req-123",
+            "always_allow",
+            None
+        )
+        .is_err());
     }
 }
