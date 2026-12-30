@@ -151,6 +151,18 @@ PRE_ROLL_CHUNKS = int(os.environ.get("DECK_VAD_PRE_ROLL_CHUNKS", "14"))  # 280 m
 VAD_START_THRESHOLD = float(os.environ.get("DECK_VAD_START_THRESHOLD", "0.60"))
 VAD_KEEP_THRESHOLD = float(os.environ.get("DECK_VAD_KEEP_THRESHOLD", "0.28"))
 
+SMART_TURN_ENABLED = _env_bool("DECK_SMART_TURN_ENABLED", True)
+SMART_TURN_MODEL = Path(
+    os.environ.get(
+        "DECK_SMART_TURN_MODEL",
+        str(Path.home() / ".local/share/deck-assistant/models/smart-turn/smart-turn-v3.2-cpu.onnx"),
+    )
+)
+SMART_TURN_THRESHOLD = float(os.environ.get("DECK_SMART_TURN_THRESHOLD", "0.50"))
+SMART_TURN_MAX_HOLD_SECS = float(os.environ.get("DECK_SMART_TURN_MAX_HOLD_SECS", "2.5"))
+SMART_TURN_THREADS = int(os.environ.get("DECK_SMART_TURN_THREADS", "4"))
+SMART_TURN_RECHECK_SECS = float(os.environ.get("DECK_SMART_TURN_RECHECK_SECS", "0.35"))
+
 ASR_PREPROCESS = _env_bool("DECK_ASR_PREPROCESS", True)
 ASR_HPF_HZ = float(os.environ.get("DECK_ASR_HPF_HZ", "85.0"))
 ASR_TARGET_RMS = float(os.environ.get("DECK_ASR_TARGET_RMS", "0.1259"))  # -18 dBFS
@@ -991,6 +1003,13 @@ class VadHysteresisStateMachine:
         self.last_voice_end = 0
         self.voiced_samples = 0
 
+    def reopen_for_hold(self, speech_start: int | None = None) -> None:
+        """Reopen an ended utterance so Smart Turn can keep listening from its start."""
+        self.state = "active"
+        if speech_start is not None:
+            self.speech_start = max(0, int(speech_start))
+        self.voiced_samples = max(self.voiced_samples, self.min_speech_samples)
+
     def step(
         self,
         prob: float,
@@ -1024,6 +1043,164 @@ class VadHysteresisStateMachine:
             return "end", span
 
         return "continue", None
+
+
+_WHISPER_N_FFT = 400
+_WHISPER_HOP_LENGTH = 160
+_WHISPER_N_MELS = 80
+_WHISPER_CHUNK_SECS = 8
+_WHISPER_HANN_WINDOW: np.ndarray | None = None
+_WHISPER_MEL_FILTERBANKS: dict[int, np.ndarray] = {}
+
+
+def _slaney_hz_to_mel(hz: np.ndarray | float) -> np.ndarray | float:
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = math.log(6.4) / 27.0
+    arr = np.asarray(hz, dtype=np.float64)
+    out = np.where(arr >= min_log_hz, min_log_mel + np.log(np.maximum(arr, min_log_hz) / min_log_hz) / logstep, arr / f_sp)
+    return float(out) if np.ndim(hz) == 0 else out
+
+
+def _slaney_mel_to_hz(mel: np.ndarray | float) -> np.ndarray | float:
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = math.log(6.4) / 27.0
+    arr = np.asarray(mel, dtype=np.float64)
+    out = np.where(arr >= min_log_mel, min_log_hz * np.exp(logstep * (arr - min_log_mel)), f_sp * arr)
+    return float(out) if np.ndim(mel) == 0 else out
+
+
+def _get_whisper_window() -> np.ndarray:
+    global _WHISPER_HANN_WINDOW
+    if _WHISPER_HANN_WINDOW is None:
+        _WHISPER_HANN_WINDOW = np.hanning(_WHISPER_N_FFT + 1)[:-1].astype(np.float32)
+    return _WHISPER_HANN_WINDOW
+
+
+def _get_whisper_mel_filterbank(sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    sr = int(sample_rate)
+    cached = _WHISPER_MEL_FILTERBANKS.get(sr)
+    if cached is not None:
+        return cached
+    fmin = 0.0
+    fmax = 8000.0 if sr == 16000 else sr / 2.0
+    mel_pts = np.linspace(
+        float(_slaney_hz_to_mel(fmin)),
+        float(_slaney_hz_to_mel(fmax)),
+        _WHISPER_N_MELS + 2,
+        dtype=np.float64,
+    )
+    hz_pts = np.asarray(_slaney_mel_to_hz(mel_pts), dtype=np.float64)
+    fft_freqs = np.fft.rfftfreq(_WHISPER_N_FFT, d=1.0 / sr)
+    f_diff = np.diff(hz_pts)
+    ramps = hz_pts[:, None] - fft_freqs[None, :]
+    lower = -ramps[:-2] / f_diff[:-1, None]
+    upper = ramps[2:] / f_diff[1:, None]
+    weights = np.maximum(0.0, np.minimum(lower, upper))
+    enorm = 2.0 / (hz_pts[2:] - hz_pts[:-2])
+    weights *= enorm[:, None]
+    fb = weights.astype(np.float32)
+    _WHISPER_MEL_FILTERBANKS[sr] = fb
+    return fb
+
+
+def whisper_log_mel_features(audio: np.ndarray, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+    """Compute right-aligned 8-second Whisper 80-bin log-mel features with shape (1, 80, 800)."""
+    sr = int(sample_rate)
+    target_len = _WHISPER_CHUNK_SECS * sr
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size > target_len:
+        arr = arr[-target_len:]
+    elif arr.size < target_len:
+        arr = np.pad(arr, (target_len - arr.size, 0), mode="constant")
+    pad = _WHISPER_N_FFT // 2
+    padded = np.pad(arr, (pad, pad), mode="reflect")
+    frames = np.lib.stride_tricks.sliding_window_view(padded, _WHISPER_N_FFT)[::_WHISPER_HOP_LENGTH][:-1]
+    window = _get_whisper_window()
+    spec = np.fft.rfft(frames * window, n=_WHISPER_N_FFT, axis=-1)
+    magnitudes = (spec.real * spec.real + spec.imag * spec.imag).astype(np.float32, copy=False)
+    mel_spec = _get_whisper_mel_filterbank(sr) @ magnitudes.T
+    log_spec = np.log10(np.maximum(mel_spec, np.float32(1e-10)))
+    log_spec = np.maximum(log_spec, log_spec.max() - np.float32(8.0))
+    log_spec = (log_spec + np.float32(4.0)) / np.float32(4.0)
+    return log_spec.astype(np.float32, copy=False)[None, :, :]
+
+
+class SmartTurnAnalyzer:
+    """Optional ONNX endpointing detector predicting whether a user turn is complete."""
+
+    def __init__(
+        self,
+        model_path: Path | str | None = None,
+        threshold: float = SMART_TURN_THRESHOLD,
+        num_threads: int = SMART_TURN_THREADS,
+        enabled: bool = True,
+    ) -> None:
+        self.model_path = Path(model_path) if model_path is not None else None
+        self.threshold = float(threshold)
+        self.num_threads = max(1, int(num_threads))
+        self.enabled = bool(enabled)
+        self.available = False
+        self._session: Any = None
+        self._input_name = "input_features"
+
+        if not self.enabled or self.model_path is None or not self.model_path.is_file():
+            return
+        try:
+            import onnxruntime as ort  # type: ignore
+        except ImportError:
+            log.info("[smart-turn] onnxruntime not installed; semantic turn detection disabled")
+            return
+        try:
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = self.num_threads
+            opts.inter_op_num_threads = 1
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            session = ort.InferenceSession(
+                str(self.model_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            inputs = session.get_inputs()
+            if inputs:
+                self._input_name = inputs[0].name
+            self._session = session
+            self.available = True
+        except Exception as exc:
+            log.warning("[smart-turn] failed to load model %s: %s", self.model_path, exc)
+
+    def predict(
+        self,
+        audio: np.ndarray,
+        sample_rate: int = SAMPLE_RATE,
+    ) -> tuple[bool, float, float] | None:
+        """Return (is_complete, prob, elapsed_ms) or None if unavailable, empty, or failed."""
+        if not self.available or self._session is None:
+            return None
+        arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            return None
+        t0 = time.monotonic()
+        try:
+            features = whisper_log_mel_features(arr, sample_rate=sample_rate)
+            outputs = self._session.run(None, {self._input_name: features})
+        except Exception as exc:
+            log.warning("[smart-turn] inference failed: %s", exc)
+            return None
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        if not outputs:
+            return None
+        flat = np.asarray(outputs[0]).reshape(-1)
+        if flat.size == 0:
+            return None
+        # smart-turn-v3.2-cpu.onnx 'logits' is already sigmoided in [0.0, 1.0].
+        prob = float(flat[0])
+        if not math.isfinite(prob):
+            return None
+        return (prob >= self.threshold, prob, elapsed_ms)
 
 
 def compute_path_a_score(
@@ -2849,6 +3026,7 @@ def capture_command(
     ack_ev: threading.Event | None = None,
     onset_timeout_secs: float | None = None,
     finish_on_blip_timeout: bool = True,
+    smart_turn: SmartTurnAnalyzer | None = None,
 ) -> tuple[np.ndarray | None, float | None]:
     """Capture command via Path A hysteresis VAD while slicing raw post-AEC audio from Path B."""
     vad_cfg = get_live_vad_config()
@@ -2871,6 +3049,8 @@ def capture_command(
     utterance_range: tuple[int, int] | None = None
     vad_end: float | None = None
     emitted_start = False
+    hold_started_at: float | None = None
+    last_smart_turn_check: float | None = None
 
     while True:
         arr = mic.read()
@@ -2898,6 +3078,40 @@ def capture_command(
                 log.info("[vad] onset timeout (%.1fs)", onset_timeout)
                 break
         elif event == "end" and span is not None:
+            if smart_turn is not None and smart_turn.available:
+                hold_elapsed = 0.0 if hold_started_at is None else now - hold_started_at
+                if hold_started_at is not None and hold_elapsed >= SMART_TURN_MAX_HOLD_SECS:
+                    log.info(
+                        "[smart-turn] max hold (%.1fs) reached -> committing turn",
+                        SMART_TURN_MAX_HOLD_SECS,
+                    )
+                elif last_smart_turn_check is None or (now - last_smart_turn_check) >= SMART_TURN_RECHECK_SECS:
+                    result = smart_turn.predict(path_b.slice_range(span[0], span[1]), SAMPLE_RATE)
+                    if result is not None:
+                        is_complete, prob, elapsed_ms = result
+                        if is_complete:
+                            log.info(
+                                "[smart-turn] complete (p=%.2f, %.0fms) -> committing turn",
+                                prob,
+                                elapsed_ms,
+                            )
+                        else:
+                            if hold_started_at is None:
+                                hold_started_at = now
+                            last_smart_turn_check = now
+                            hold_elapsed = now - hold_started_at
+                            log.info(
+                                "[smart-turn] incomplete (p=%.2f, %.0fms) -> holding turn (%.1f/%.1fs)",
+                                prob,
+                                elapsed_ms,
+                                hold_elapsed,
+                                SMART_TURN_MAX_HOLD_SECS,
+                            )
+                            vad.reopen_for_hold(span[0])
+                            continue
+                else:
+                    vad.reopen_for_hold(span[0])
+                    continue
             vad_end = time.monotonic()
             utterance_range = span
             log.info(
@@ -3036,6 +3250,7 @@ def run_turn(
     *,
     onset_timeout_secs: float | None = None,
     is_follow_up: bool = False,
+    smart_turn: SmartTurnAnalyzer | None = None,
 ) -> str:
     """Run one voice turn. Returns 'ok', 'barge_in', 'no_reply', 'silence', or 'mic_dead'."""
     t_wake = time.monotonic()
@@ -3053,6 +3268,7 @@ def run_turn(
         ack_ev=speaker.ack_ev if is_wake_src else None,
         onset_timeout_secs=onset_timeout_secs,
         finish_on_blip_timeout=is_follow_up,
+        smart_turn=smart_turn,
     )
     if audio is None or t_vad_end is None:
         return "mic_dead"
@@ -3208,6 +3424,20 @@ def main() -> int:
     tts = build_tts()
     ack_pcm = load_ack_pcm(tts)
     speaker = StreamingSpeaker(tts, ack_pcm, events)
+    smart_turn = SmartTurnAnalyzer(
+        SMART_TURN_MODEL,
+        threshold=SMART_TURN_THRESHOLD,
+        num_threads=SMART_TURN_THREADS,
+        enabled=SMART_TURN_ENABLED,
+    )
+    log.info(
+        "[init] smart-turn available=%s enabled=%s threshold=%.2f max_hold=%.1fs model=%s",
+        smart_turn.available,
+        SMART_TURN_ENABLED,
+        SMART_TURN_THRESHOLD,
+        SMART_TURN_MAX_HOLD_SECS,
+        SMART_TURN_MODEL,
+    )
 
     wake_watcher: DualMicWakeWatcher | None = None
     if WAKE_ENGINE in ("dualmic", "hybrid"):
@@ -3410,6 +3640,7 @@ def main() -> int:
                                     src,
                                     onset_timeout_secs=follow_up_timeout,
                                     is_follow_up=is_follow_up,
+                                    smart_turn=smart_turn,
                                 )
                                 if res == "barge_in":
                                     src = "barge_in"

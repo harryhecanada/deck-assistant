@@ -2272,5 +2272,203 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
         )
 
 
+class TestSmartTurnIntegration(unittest.TestCase):
+    def setUp(self) -> None:
+        self._saved_vad = sw.get_live_vad_config()
+        sw.apply_vad_config({"sensitivity_pct": 60})
+
+    def tearDown(self) -> None:
+        sw.apply_vad_config(self._saved_vad)
+
+    def test_whisper_log_mel_features_shapes_alignment_and_finiteness(self) -> None:
+        sr = 16000
+        t1 = np.arange(sr, dtype=np.float32) / sr
+        tone_1s = (0.3 * np.sin(2.0 * math.pi * 440.0 * t1)).astype(np.float32)
+
+        short_feat = sw.whisper_log_mel_features(tone_1s, sample_rate=sr)
+        self.assertEqual(short_feat.shape, (1, 80, 800))
+        self.assertEqual(short_feat.dtype, np.float32)
+        self.assertTrue(np.all(np.isfinite(short_feat)))
+        # Left-padded: first 600 frames are pure silence, last 80 frames carry tone energy.
+        self.assertLess(float(np.max(short_feat[0, :, :600])), float(np.max(short_feat[0, :, 720:])))
+
+        exact_audio = np.zeros(8 * sr, dtype=np.float32)
+        exact_audio[-sr:] = tone_1s
+        exact_feat = sw.whisper_log_mel_features(exact_audio, sample_rate=sr)
+        self.assertEqual(exact_feat.shape, (1, 80, 800))
+        self.assertEqual(exact_feat.dtype, np.float32)
+        self.assertTrue(np.all(np.isfinite(exact_feat)))
+        self.assertTrue(np.array_equal(short_feat, exact_feat))
+
+        prefix = (0.4 * np.sin(2.0 * math.pi * 1200.0 * np.arange(2 * sr, dtype=np.float32) / sr)).astype(np.float32)
+        long_audio = np.concatenate([prefix, exact_audio])
+        long_feat = sw.whisper_log_mel_features(long_audio, sample_rate=sr)
+        self.assertEqual(long_feat.shape, (1, 80, 800))
+        self.assertEqual(long_feat.dtype, np.float32)
+        self.assertTrue(np.all(np.isfinite(long_feat)))
+        self.assertTrue(np.array_equal(long_feat, exact_feat))
+
+    def test_smart_turn_analyzer_mocked_onnxruntime(self) -> None:
+        audio = np.full(1600, 0.1, dtype=np.float32)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.onnx"
+            analyzer_missing = sw.SmartTurnAnalyzer(missing, threshold=0.5, enabled=True)
+            self.assertFalse(analyzer_missing.available)
+            self.assertIsNone(analyzer_missing.predict(audio))
+
+            model_file = Path(tmp) / "smart-turn-v3.2-cpu.onnx"
+            model_file.write_bytes(b"fake-onnx")
+
+            analyzer_disabled = sw.SmartTurnAnalyzer(model_file, threshold=0.5, enabled=False)
+            self.assertFalse(analyzer_disabled.available)
+            self.assertIsNone(analyzer_disabled.predict(audio))
+
+            output_holder = {"value": np.array([[0.8]], dtype=np.float32)}
+            captured: dict[str, object] = {}
+
+            class _FakeSessionOptions:
+                def __init__(self) -> None:
+                    self.intra_op_num_threads = None
+                    self.inter_op_num_threads = None
+                    self.graph_optimization_level = None
+
+            class _FakeSession:
+                def __init__(self, path: str, sess_options=None, providers=None) -> None:
+                    captured["path"] = path
+                    captured["sess_options"] = sess_options
+                    captured["providers"] = providers
+
+                def get_inputs(self):
+                    return [types.SimpleNamespace(name="input_features")]
+
+                def run(self, _outputs, feed):
+                    captured["input_keys"] = list(feed.keys())
+                    captured["input_shape"] = feed["input_features"].shape
+                    return [output_holder["value"]]
+
+            fake_ort = types.SimpleNamespace(
+                SessionOptions=_FakeSessionOptions,
+                GraphOptimizationLevel=types.SimpleNamespace(ORT_ENABLE_ALL="ORT_ENABLE_ALL"),
+                InferenceSession=_FakeSession,
+            )
+
+            with mock.patch.dict(sys.modules, {"onnxruntime": fake_ort}):
+                analyzer = sw.SmartTurnAnalyzer(model_file, threshold=0.50, num_threads=3, enabled=True)
+
+            self.assertTrue(analyzer.available)
+            self.assertEqual(captured["path"], str(model_file))
+            self.assertEqual(captured["providers"], ["CPUExecutionProvider"])
+            opts = captured["sess_options"]
+            self.assertEqual(opts.intra_op_num_threads, 3)
+            self.assertEqual(opts.inter_op_num_threads, 1)
+            self.assertEqual(opts.graph_optimization_level, "ORT_ENABLE_ALL")
+
+            # Raw 0.8 stays 0.8 (no second sigmoid, which would produce ~0.69).
+            res_high = analyzer.predict(audio)
+            self.assertIsNotNone(res_high)
+            assert res_high is not None
+            self.assertTrue(res_high[0])
+            self.assertAlmostEqual(res_high[1], 0.8, places=6)
+            self.assertGreaterEqual(res_high[2], 0.0)
+            self.assertEqual(captured["input_keys"], ["input_features"])
+            self.assertEqual(captured["input_shape"], (1, 80, 800))
+
+            output_holder["value"] = np.array([[0.2]], dtype=np.float32)
+            res_low = analyzer.predict(audio)
+            self.assertIsNotNone(res_low)
+            assert res_low is not None
+            self.assertFalse(res_low[0])
+            self.assertAlmostEqual(res_low[1], 0.2, places=6)
+
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                with self.subTest(bad=bad):
+                    output_holder["value"] = np.array([[bad]], dtype=np.float32)
+                    self.assertIsNone(analyzer.predict(audio))
+
+            self.assertIsNone(analyzer.predict(np.zeros(0, dtype=np.float32)))
+
+    def test_capture_command_holds_incomplete_turn_and_preserves_start_audio(self) -> None:
+        import itertools
+
+        class _FakeMic:
+            def __init__(self, frames: list[np.ndarray]) -> None:
+                self._frames = iter(frames)
+
+            def read(self) -> np.ndarray | None:
+                return next(self._frames, None)
+
+        class _FakeSmartTurn:
+            def __init__(self, results: list[tuple[bool, float, float] | None], available: bool = True) -> None:
+                self.available = available
+                self._results = iter(results)
+                self.seen_lengths: list[int] = []
+
+            def predict(self, audio: np.ndarray, sample_rate: int = 16000):
+                self.seen_lengths.append(int(audio.size))
+                return next(self._results, (True, 0.9, 10.0))
+
+        fake_events = types.SimpleNamespace(post=lambda *_a, **_kw: None)
+        # First burst (marker amplitude 0.21), pause past hangover, quiet gap, second burst (0.31), final silence.
+        burst1 = [np.full(320, 0.21, dtype=np.float32) for _ in range(15)]
+        pause1 = [np.full(320, 0.0001, dtype=np.float32) for _ in range(38)]
+        burst2 = [np.full(320, 0.31, dtype=np.float32) for _ in range(15)]
+        pause2 = [np.full(320, 0.0001, dtype=np.float32) for _ in range(40)]
+        frames = burst1 + pause1 + burst2 + pause2
+
+        fake_st = _FakeSmartTurn([(False, 0.20, 12.0), (True, 0.88, 11.0)])
+        clock = itertools.count(0.0, 0.02)
+        with (
+            mock.patch.object(sw, "SMART_TURN_RECHECK_SECS", 0.35),
+            mock.patch.object(sw, "SMART_TURN_MAX_HOLD_SECS", 2.5),
+            mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock)),
+        ):
+            audio, vad_end = sw.capture_command(_FakeMic(frames), fake_events, smart_turn=fake_st)
+
+        self.assertIsNotNone(vad_end)
+        self.assertIsNotNone(audio)
+        assert audio is not None
+        self.assertEqual(len(fake_st.seen_lengths), 2)
+        self.assertGreater(fake_st.seen_lengths[1], fake_st.seen_lengths[0])
+        # Original utterance start (burst1 at 0.21) and continuation (burst2 at 0.31) are both preserved.
+        self.assertTrue(np.any(np.isclose(audio, 0.21, atol=1e-5)))
+        self.assertTrue(np.any(np.isclose(audio, 0.31, atol=1e-5)))
+
+        # Fallback: smart_turn=None and smart_turn.available=False both commit on first VAD end.
+        for label, st in (("none", None), ("unavailable", _FakeSmartTurn([(False, 0.1, 5.0)], available=False))):
+            with self.subTest(fallback=label):
+                clock_fb = itertools.count(0.0, 0.02)
+                with mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock_fb)):
+                    audio_fb, vad_end_fb = sw.capture_command(_FakeMic(frames), fake_events, smart_turn=st)
+                self.assertIsNotNone(vad_end_fb)
+                self.assertIsNotNone(audio_fb)
+                assert audio_fb is not None
+                self.assertTrue(np.any(np.isclose(audio_fb, 0.21, atol=1e-5)))
+                self.assertFalse(np.any(np.isclose(audio_fb, 0.31, atol=1e-5)))
+                if st is not None:
+                    self.assertEqual(st.seen_lengths, [])
+
+        # Max-hold cap commits even when smart_turn keeps returning incomplete.
+        silent_tail = [np.full(320, 0.0001, dtype=np.float32) for _ in range(180)]
+        always_incomplete = _FakeSmartTurn([(False, 0.15, 10.0)] * 20)
+        clock_max = itertools.count(0.0, 0.02)
+        with (
+            mock.patch.object(sw, "SMART_TURN_RECHECK_SECS", 0.35),
+            mock.patch.object(sw, "SMART_TURN_MAX_HOLD_SECS", 1.0),
+            mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock_max)),
+        ):
+            audio_max, vad_end_max = sw.capture_command(
+                _FakeMic(burst1 + silent_tail),
+                fake_events,
+                smart_turn=always_incomplete,
+            )
+        self.assertIsNotNone(vad_end_max)
+        self.assertIsNotNone(audio_max)
+        assert audio_max is not None
+        self.assertTrue(np.any(np.isclose(audio_max, 0.21, atol=1e-5)))
+        self.assertGreaterEqual(len(always_incomplete.seen_lengths), 2)
+        self.assertLessEqual(len(always_incomplete.seen_lengths), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
