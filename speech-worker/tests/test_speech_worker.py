@@ -1111,5 +1111,243 @@ class TestVadSensitivityConfig(unittest.TestCase):
         self.assertGreater(audio_high.size, 0)
 
 
+class TestAudioSettingsSuite(unittest.TestCase):
+    def setUp(self) -> None:
+        self._saved_audio = sw.get_live_audio_settings()
+        self._saved_vad = sw.get_live_vad_config()
+
+    def tearDown(self) -> None:
+        sw.apply_audio_settings(self._saved_audio)
+        sw.apply_vad_config(self._saved_vad)
+
+    def test_apply_audio_settings_updates_all_fields_and_ignores_malformed(self) -> None:
+        msg = {
+            "type": "audio_settings",
+            "settings": {
+                "vad_sensitivity_pct": 85,
+                "wake_sensitivity_pct": 100,
+                "hangover_ms_override": 1400,
+                "barge_in_enabled": False,
+                "barge_in_sensitivity_pct": 0,
+                "follow_up_window_secs": 10,
+                "asr_hotwords": ["  花花 ", "", "开灯", "花花", "台灯"],
+                "tts_gain": 1.35,
+                "night_volume_cap_enabled": True,
+                "night_tts_gain": 0.45,
+                "night_start_hour": 23,
+                "night_end_hour": 6,
+            },
+        }
+        updated = sw.apply_audio_settings(msg)
+        self.assertEqual(updated["settings"]["vad_sensitivity_pct"], 85)
+        self.assertEqual(sw.get_live_vad_config()["sensitivity_pct"], 85)
+        self.assertEqual(sw.get_live_vad_config()["hangover_ms"], 1400)
+        self.assertEqual(updated["params"]["vad"]["hangover_ms"], 1400)
+        self.assertAlmostEqual(float(updated["params"]["wake"]["wake_threshold"]), 0.02, places=6)
+        self.assertAlmostEqual(float(updated["params"]["wake"]["bias_prob"]), 0.06, places=6)
+        self.assertAlmostEqual(float(updated["params"]["wake"]["min_rms"]), 0.0008, places=6)
+        self.assertAlmostEqual(float(updated["params"]["wake"]["loose_threshold"]), 0.015, places=6)
+        self.assertAlmostEqual(float(updated["params"]["wake"]["loose_score"]), 4.0, places=6)
+        self.assertFalse(updated["params"]["barge_in"]["enabled"])
+        self.assertAlmostEqual(float(updated["params"]["barge_in"]["barge_in_rms"]), 0.16, places=6)
+        self.assertEqual(updated["params"]["barge_in"]["barge_in_chunks"], 20)
+        self.assertEqual(updated["params"]["follow_up_window_secs"], 10)
+        self.assertEqual(updated["settings"]["asr_hotwords"], ["花花", "开灯", "台灯"])
+        self.assertEqual(updated["params"]["asr_prompt"], "花花，开灯，台灯")
+        self.assertAlmostEqual(float(updated["params"]["tts_gain"]), 1.35, places=6)
+        self.assertTrue(updated["params"]["night_volume_cap_enabled"])
+        self.assertAlmostEqual(float(updated["params"]["night_tts_gain"]), 0.45, places=6)
+        self.assertEqual(updated["params"]["night_start_hour"], 23)
+        self.assertEqual(updated["params"]["night_end_hour"], 6)
+
+        # Explicit None clears hangover_ms_override back to curve value
+        cleared = sw.apply_audio_settings({"type": "audio_settings", "settings": {"hangover_ms_override": None}})
+        self.assertIsNone(cleared["settings"]["hangover_ms_override"])
+        self.assertEqual(cleared["params"]["vad"]["hangover_ms"], sw.vad_params_from_sensitivity(85)["hangover_ms"])
+
+        # Malformed payloads leave state unchanged
+        before = sw.get_live_audio_settings()
+        for bad in (
+            None,
+            "bad",
+            [],
+            {},
+            {"type": "audio_settings"},
+            {"type": "audio_settings", "settings": "bad"},
+            {"type": "audio_settings", "params": 123},
+            {"type": "audio_settings", "settings": {"tts_gain": float("nan")}},
+            {"type": "audio_settings", "settings": {"barge_in_enabled": "yes"}},
+            {"type": "audio_settings", "settings": {"asr_hotwords": [1, 2]}},
+        ):
+            with self.subTest(bad=bad):
+                res = sw.apply_audio_settings(bad)  # type: ignore[arg-type]
+                self.assertEqual(res, before)
+                self.assertEqual(sw.get_live_audio_settings(), before)
+
+    def test_effective_qwen_tts_gain_wrapping_non_wrapping_and_disabled(self) -> None:
+        sw.apply_audio_settings(
+            {
+                "settings": {
+                    "tts_gain": 1.25,
+                    "night_volume_cap_enabled": False,
+                    "night_tts_gain": 0.55,
+                    "night_start_hour": 22,
+                    "night_end_hour": 7,
+                }
+            }
+        )
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=23), 1.25, places=6)
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=3), 1.25, places=6)
+
+        # Wrapping window 22..7
+        sw.apply_audio_settings({"settings": {"night_volume_cap_enabled": True}})
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=21), 1.25, places=6)
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=22), 0.55, places=6)
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=0), 0.55, places=6)
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=6), 0.55, places=6)
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=7), 1.25, places=6)
+
+        # Never boosts quieter tts_gain
+        sw.apply_audio_settings({"settings": {"tts_gain": 0.35}})
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=23), 0.35, places=6)
+
+        # Non-wrapping window 1..6
+        sw.apply_audio_settings(
+            {"settings": {"tts_gain": 1.10, "night_start_hour": 1, "night_end_hour": 6}}
+        )
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=0), 1.10, places=6)
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=1), 0.55, places=6)
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=5), 0.55, places=6)
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=6), 1.10, places=6)
+
+        # Equal start/end disables window
+        sw.apply_audio_settings({"settings": {"night_start_hour": 22, "night_end_hour": 22}})
+        self.assertAlmostEqual(sw.effective_qwen_tts_gain(hour=22), 1.10, places=6)
+
+    def test_dualmic_update_thresholds_restarts_only_on_meaningful_change(self) -> None:
+        watcher = sw.DualMicWakeWatcher(threshold=0.06, min_rms=0.002)
+
+        class _FakeChild:
+            def __init__(self) -> None:
+                self.terminated = False
+
+            def poll(self):
+                return 0 if self.terminated else None
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+        proc = _FakeChild()
+        watcher._proc = proc  # type: ignore[assignment]
+
+        # Negligible change -> no restart
+        self.assertFalse(watcher.update_thresholds(0.06005, 0.002005))
+        self.assertFalse(proc.terminated)
+        self.assertFalse(watcher._restart_requested.is_set())
+
+        # Invalid inputs -> no restart
+        self.assertFalse(watcher.update_thresholds(0.0, 0.002))
+        self.assertFalse(watcher.update_thresholds(float("nan"), 0.002))
+        self.assertFalse(watcher.update_thresholds(0.08, -0.001))
+        self.assertFalse(proc.terminated)
+
+        # Meaningful change -> updates args and terminates child for respawn
+        self.assertTrue(watcher.update_thresholds(0.03, 0.0012))
+        self.assertTrue(proc.terminated)
+        self.assertTrue(watcher._restart_requested.is_set())
+        cmd = watcher._build_cmd()
+        self.assertEqual(cmd[cmd.index("--threshold") + 1], "0.0300")
+        self.assertEqual(cmd[cmd.index("--min-rms") + 1], "0.00120")
+
+    def test_ws_watcher_routes_vad_config_and_audio_settings_without_touching_prev_state(self) -> None:
+        external_calls: list[int] = []
+        audio_cb_calls: list[dict[str, object]] = []
+        watcher = sw.ExternalStateWsWatcher(
+            "ws://127.0.0.1:1/ws",
+            lambda: external_calls.append(1),
+            on_audio_settings=lambda cfg: audio_cb_calls.append(cfg),
+        )
+
+        prev = watcher._handle_message({"type": "snapshot", "snapshot": {"assistant_state": "idle"}}, None)
+        self.assertEqual(prev, "idle")
+        self.assertEqual(external_calls, [])
+
+        prev = watcher._handle_message({"type": "vad_config", "sensitivity_pct": 75}, prev)
+        self.assertEqual(prev, "idle")
+        self.assertEqual(sw.get_live_vad_config()["sensitivity_pct"], 75)
+        self.assertEqual(external_calls, [])
+
+        prev = watcher._handle_message(
+            {
+                "type": "audio_settings",
+                "settings": {"wake_sensitivity_pct": 90, "follow_up_window_secs": 7},
+            },
+            prev,
+        )
+        self.assertEqual(prev, "idle")
+        self.assertEqual(sw.get_live_audio_settings()["settings"]["wake_sensitivity_pct"], 90)
+        self.assertEqual(sw.get_live_audio_settings()["params"]["follow_up_window_secs"], 7)
+        self.assertEqual(len(audio_cb_calls), 1)
+        self.assertEqual(external_calls, [])
+
+        # Confirm prev_state remained "idle" so a live idle -> listening tick still triggers
+        prev = watcher._handle_message({"type": "audio_tick", "assistant_state": "listening"}, prev)
+        self.assertEqual(prev, "listening")
+        self.assertEqual(external_calls, [1])
+
+    def test_live_asr_prompt_and_barge_in_disable(self) -> None:
+        sw.apply_audio_settings({"settings": {"asr_hotwords": ["花花", "空调"]}})
+        seen_bodies: list[bytes] = []
+
+        class _FakeResp:
+            def read(self) -> bytes:
+                return b'{"text": "ok"}'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            seen_bodies.append(req.data)
+            return _FakeResp()
+
+        with mock.patch.object(sw.urllib.request, "urlopen", side_effect=fake_urlopen):
+            sw.transcribe_qwen_http(np.full(320, 0.1, dtype=np.float32))
+            sw.transcribe_qwen_http(np.full(320, 0.1, dtype=np.float32), prompt="自定义")
+
+        self.assertIn("花花，空调".encode("utf-8"), seen_bodies[0])
+        self.assertIn("自定义".encode("utf-8"), seen_bodies[1])
+        self.assertNotIn("花花，空调".encode("utf-8"), seen_bodies[1])
+
+        # Disabled barge-in ignores loud speech and lets play thread finish
+        sw.apply_audio_settings({"settings": {"barge_in_enabled": False, "barge_in_sensitivity_pct": 100}})
+        stopped = []
+
+        class _FakeSpeaker:
+            def stop(self) -> None:
+                stopped.append(1)
+
+        class _FakePlayThread:
+            def __init__(self) -> None:
+                self._left = 10
+
+            def is_alive(self) -> bool:
+                self._left -= 1
+                return self._left >= 0
+
+        class _LoudMic:
+            def read(self) -> np.ndarray:
+                return np.full(320, 0.8, dtype=np.float32)
+
+        import itertools
+        clock = itertools.count(0.0, 0.1)
+        with mock.patch.object(sw.time, "monotonic", side_effect=lambda: next(clock)):
+            res = sw.wait_with_barge_in(_LoudMic(), None, None, _FakeSpeaker(), _FakePlayThread())
+        self.assertIsNone(res)
+        self.assertEqual(stopped, [])
+
+
 if __name__ == "__main__":
     unittest.main()

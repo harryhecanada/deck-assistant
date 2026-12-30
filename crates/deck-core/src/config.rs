@@ -157,6 +157,257 @@ pub fn vad_params_from_sensitivity(pct: u8) -> VadSensitivityParams {
     }
 }
 
+pub const DEFAULT_TTS_GAIN: f32 = 1.10;
+pub const DEFAULT_NIGHT_TTS_GAIN: f32 = 0.55;
+
+fn default_asr_hotwords() -> Vec<String> {
+    [
+        "花花",
+        "开灯",
+        "关灯",
+        "看看灯",
+        "天气",
+        "Home Assistant",
+        "Steam Deck",
+        "Wi-Fi",
+        "客厅",
+        "卧室",
+        "厨房",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn clean_asr_hotwords(words: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len());
+    for word in words {
+        let trimmed = word.trim();
+        if trimmed.is_empty() || out.iter().any(|existing: &String| existing == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+fn deserialize_double_option_u32<'de, D>(deserializer: D) -> Result<Option<Option<u32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u32>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub vad_sensitivity_pct: u8,
+    pub wake_sensitivity_pct: u8,
+    pub hangover_ms_override: Option<u32>,
+    pub barge_in_enabled: bool,
+    pub barge_in_sensitivity_pct: u8,
+    pub follow_up_window_secs: u8,
+    pub asr_hotwords: Vec<String>,
+    pub tts_gain: f32,
+    pub night_volume_cap_enabled: bool,
+    pub night_tts_gain: f32,
+    pub night_start_hour: u8,
+    pub night_end_hour: u8,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            vad_sensitivity_pct: 60,
+            wake_sensitivity_pct: 60,
+            hangover_ms_override: None,
+            barge_in_enabled: true,
+            barge_in_sensitivity_pct: 50,
+            follow_up_window_secs: 0,
+            asr_hotwords: default_asr_hotwords(),
+            tts_gain: DEFAULT_TTS_GAIN,
+            night_volume_cap_enabled: false,
+            night_tts_gain: DEFAULT_NIGHT_TTS_GAIN,
+            night_start_hour: 22,
+            night_end_hour: 7,
+        }
+    }
+}
+
+impl AudioSettings {
+    pub fn clamp_in_place(&mut self) {
+        self.vad_sensitivity_pct = self.vad_sensitivity_pct.min(100);
+        self.wake_sensitivity_pct = self.wake_sensitivity_pct.min(100);
+        self.hangover_ms_override = self.hangover_ms_override.map(|h| h.clamp(300, 1500));
+        self.barge_in_sensitivity_pct = self.barge_in_sensitivity_pct.min(100);
+        self.follow_up_window_secs = self.follow_up_window_secs.min(15);
+        self.asr_hotwords = clean_asr_hotwords(&self.asr_hotwords);
+        self.tts_gain = if self.tts_gain.is_finite() {
+            self.tts_gain.clamp(0.2, 2.0)
+        } else {
+            DEFAULT_TTS_GAIN
+        };
+        self.night_tts_gain = if self.night_tts_gain.is_finite() {
+            self.night_tts_gain.clamp(0.1, 1.5)
+        } else {
+            DEFAULT_NIGHT_TTS_GAIN
+        };
+        self.night_start_hour = self.night_start_hour.min(23);
+        self.night_end_hour = self.night_end_hour.min(23);
+    }
+
+    pub fn apply_patch(&mut self, patch: AudioSettingsPatch) {
+        if let Some(v) = patch.vad_sensitivity_pct {
+            self.vad_sensitivity_pct = v;
+        }
+        if let Some(v) = patch.wake_sensitivity_pct {
+            self.wake_sensitivity_pct = v;
+        }
+        if let Some(v) = patch.hangover_ms_override {
+            self.hangover_ms_override = v;
+        }
+        if let Some(v) = patch.barge_in_enabled {
+            self.barge_in_enabled = v;
+        }
+        if let Some(v) = patch.barge_in_sensitivity_pct {
+            self.barge_in_sensitivity_pct = v;
+        }
+        if let Some(v) = patch.follow_up_window_secs {
+            self.follow_up_window_secs = v;
+        }
+        if let Some(v) = patch.asr_hotwords {
+            self.asr_hotwords = v;
+        }
+        if let Some(v) = patch.tts_gain {
+            self.tts_gain = v;
+        }
+        if let Some(v) = patch.night_volume_cap_enabled {
+            self.night_volume_cap_enabled = v;
+        }
+        if let Some(v) = patch.night_tts_gain {
+            self.night_tts_gain = v;
+        }
+        if let Some(v) = patch.night_start_hour {
+            self.night_start_hour = v;
+        }
+        if let Some(v) = patch.night_end_hour {
+            self.night_end_hour = v;
+        }
+        self.clamp_in_place();
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AudioSettingsPatch {
+    pub vad_sensitivity_pct: Option<u8>,
+    pub wake_sensitivity_pct: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_double_option_u32")]
+    pub hangover_ms_override: Option<Option<u32>>,
+    pub barge_in_enabled: Option<bool>,
+    pub barge_in_sensitivity_pct: Option<u8>,
+    pub follow_up_window_secs: Option<u8>,
+    pub asr_hotwords: Option<Vec<String>>,
+    pub tts_gain: Option<f32>,
+    pub night_volume_cap_enabled: Option<bool>,
+    pub night_tts_gain: Option<f32>,
+    pub night_start_hour: Option<u8>,
+    pub night_end_hour: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WakeSensitivityParams {
+    pub sensitivity_pct: u8,
+    pub wake_threshold: f32,
+    pub bias_prob: f32,
+    pub min_rms: f32,
+    pub loose_threshold: f32,
+    pub loose_score: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BargeInParams {
+    pub enabled: bool,
+    pub sensitivity_pct: u8,
+    pub barge_in_rms: f32,
+    pub barge_in_chunks: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolvedAudioParams {
+    pub vad: VadSensitivityParams,
+    pub wake: WakeSensitivityParams,
+    pub barge_in: BargeInParams,
+    pub follow_up_window_secs: u8,
+    pub asr_prompt: String,
+    pub tts_gain: f32,
+    pub night_volume_cap_enabled: bool,
+    pub night_tts_gain: f32,
+    pub night_start_hour: u8,
+    pub night_end_hour: u8,
+}
+
+pub fn resolve_audio_params(settings: &AudioSettings) -> ResolvedAudioParams {
+    let mut clamped = settings.clone();
+    clamped.clamp_in_place();
+
+    let mut vad = vad_params_from_sensitivity(clamped.vad_sensitivity_pct);
+    if let Some(h) = clamped.hangover_ms_override {
+        vad.hangover_ms = h;
+    }
+
+    let ws = clamped.wake_sensitivity_pct as f32 / 100.0;
+    let wake = WakeSensitivityParams {
+        sensitivity_pct: clamped.wake_sensitivity_pct,
+        wake_threshold: 0.16 - 0.14 * ws,
+        bias_prob: 0.40 - 0.34 * ws,
+        min_rms: 0.005 - 0.0042 * ws,
+        loose_threshold: 0.05 - 0.035 * ws,
+        loose_score: 2.6 + 1.4 * ws,
+    };
+
+    let bs = clamped.barge_in_sensitivity_pct as f32 / 100.0;
+    let barge_in = BargeInParams {
+        enabled: clamped.barge_in_enabled,
+        sensitivity_pct: clamped.barge_in_sensitivity_pct,
+        barge_in_rms: 0.16 - 0.12 * bs,
+        barge_in_chunks: (20.0 - 14.0 * bs).round() as usize,
+    };
+
+    let asr_prompt = clamped.asr_hotwords.join("，");
+
+    ResolvedAudioParams {
+        vad,
+        wake,
+        barge_in,
+        follow_up_window_secs: clamped.follow_up_window_secs,
+        asr_prompt,
+        tts_gain: clamped.tts_gain,
+        night_volume_cap_enabled: clamped.night_volume_cap_enabled,
+        night_tts_gain: clamped.night_tts_gain,
+        night_start_hour: clamped.night_start_hour,
+        night_end_hour: clamped.night_end_hour,
+    }
+}
+
+pub fn effective_tts_gain_at_hour(settings: &AudioSettings, hour: u8) -> f32 {
+    let mut clamped = settings.clone();
+    clamped.clamp_in_place();
+    if !clamped.night_volume_cap_enabled || clamped.night_start_hour == clamped.night_end_hour {
+        return clamped.tts_gain;
+    }
+    let h = hour % 24;
+    let in_night = if clamped.night_start_hour < clamped.night_end_hour {
+        h >= clamped.night_start_hour && h < clamped.night_end_hour
+    } else {
+        h >= clamped.night_start_hour || h < clamped.night_end_hour
+    };
+    if in_night {
+        clamped.tts_gain.min(clamped.night_tts_gain)
+    } else {
+        clamped.tts_gain
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum HarnessKind {
@@ -634,5 +885,183 @@ touch_file = "/run/user/1000/huahua-touch"
             assert!(cur.hangover_ms > prev.hangover_ms);
             prev = cur;
         }
+    }
+
+    #[test]
+    fn audio_settings_defaults_and_clamping() {
+        let defaults = AudioSettings::default();
+        assert_eq!(defaults.vad_sensitivity_pct, 60);
+        assert_eq!(defaults.wake_sensitivity_pct, 60);
+        assert_eq!(defaults.hangover_ms_override, None);
+        assert!(defaults.barge_in_enabled);
+        assert_eq!(defaults.barge_in_sensitivity_pct, 50);
+        assert_eq!(defaults.follow_up_window_secs, 0);
+        assert_eq!(
+            defaults.asr_hotwords,
+            vec![
+                "花花",
+                "开灯",
+                "关灯",
+                "看看灯",
+                "天气",
+                "Home Assistant",
+                "Steam Deck",
+                "Wi-Fi",
+                "客厅",
+                "卧室",
+                "厨房",
+            ]
+        );
+        assert!((defaults.tts_gain - 1.10).abs() < 1e-6);
+        assert!(!defaults.night_volume_cap_enabled);
+        assert!((defaults.night_tts_gain - 0.55).abs() < 1e-6);
+        assert_eq!(defaults.night_start_hour, 22);
+        assert_eq!(defaults.night_end_hour, 7);
+
+        let mut dirty = AudioSettings {
+            vad_sensitivity_pct: 140,
+            wake_sensitivity_pct: 200,
+            hangover_ms_override: Some(50),
+            barge_in_enabled: false,
+            barge_in_sensitivity_pct: 180,
+            follow_up_window_secs: 45,
+            asr_hotwords: vec![
+                "  花花 ".into(),
+                "".into(),
+                "   ".into(),
+                "开灯".into(),
+                "花花".into(),
+                "  客厅  ".into(),
+            ],
+            tts_gain: f32::NAN,
+            night_volume_cap_enabled: true,
+            night_tts_gain: f32::INFINITY,
+            night_start_hour: 29,
+            night_end_hour: 24,
+        };
+        dirty.clamp_in_place();
+        assert_eq!(dirty.vad_sensitivity_pct, 100);
+        assert_eq!(dirty.wake_sensitivity_pct, 100);
+        assert_eq!(dirty.hangover_ms_override, Some(300));
+        assert_eq!(dirty.barge_in_sensitivity_pct, 100);
+        assert_eq!(dirty.follow_up_window_secs, 15);
+        assert_eq!(dirty.asr_hotwords, vec!["花花", "开灯", "客厅"]);
+        assert!((dirty.tts_gain - 1.10).abs() < 1e-6);
+        assert!((dirty.night_tts_gain - 0.55).abs() < 1e-6);
+        assert_eq!(dirty.night_start_hour, 23);
+        assert_eq!(dirty.night_end_hour, 23);
+
+        dirty.hangover_ms_override = Some(2500);
+        dirty.tts_gain = 3.5;
+        dirty.night_tts_gain = 0.01;
+        dirty.clamp_in_place();
+        assert_eq!(dirty.hangover_ms_override, Some(1500));
+        assert!((dirty.tts_gain - 2.0).abs() < 1e-6);
+        assert!((dirty.night_tts_gain - 0.1).abs() < 1e-6);
+
+        dirty.tts_gain = 0.05;
+        dirty.night_tts_gain = 2.5;
+        dirty.clamp_in_place();
+        assert!((dirty.tts_gain - 0.2).abs() < 1e-6);
+        assert!((dirty.night_tts_gain - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resolve_audio_params_endpoints_monotonicity_hangover_and_prompt() {
+        let s0 = AudioSettings {
+            vad_sensitivity_pct: 0,
+            wake_sensitivity_pct: 0,
+            hangover_ms_override: None,
+            barge_in_enabled: true,
+            barge_in_sensitivity_pct: 0,
+            asr_hotwords: vec!["  花花 ".into(), "".into(), "开灯".into(), "花花".into()],
+            ..AudioSettings::default()
+        };
+        let p0 = resolve_audio_params(&s0);
+        assert!((p0.wake.wake_threshold - 0.16).abs() < 1e-6);
+        assert!((p0.wake.bias_prob - 0.40).abs() < 1e-6);
+        assert!((p0.wake.min_rms - 0.005).abs() < 1e-6);
+        assert!((p0.wake.loose_threshold - 0.05).abs() < 1e-6);
+        assert!((p0.wake.loose_score - 2.6).abs() < 1e-6);
+        assert!((p0.barge_in.barge_in_rms - 0.16).abs() < 1e-6);
+        assert_eq!(p0.barge_in.barge_in_chunks, 20);
+        assert_eq!(p0.vad.hangover_ms, 450);
+        assert_eq!(p0.asr_prompt, "花花，开灯");
+
+        let s100 = AudioSettings {
+            vad_sensitivity_pct: 100,
+            wake_sensitivity_pct: 100,
+            hangover_ms_override: Some(1234),
+            barge_in_enabled: false,
+            barge_in_sensitivity_pct: 100,
+            ..AudioSettings::default()
+        };
+        let p100 = resolve_audio_params(&s100);
+        assert!((p100.wake.wake_threshold - 0.02).abs() < 1e-6);
+        assert!((p100.wake.bias_prob - 0.06).abs() < 1e-6);
+        assert!((p100.wake.min_rms - 0.0008).abs() < 1e-6);
+        assert!((p100.wake.loose_threshold - 0.015).abs() < 1e-6);
+        assert!((p100.wake.loose_score - 4.0).abs() < 1e-6);
+        assert!(!p100.barge_in.enabled);
+        assert!((p100.barge_in.barge_in_rms - 0.04).abs() < 1e-6);
+        assert_eq!(p100.barge_in.barge_in_chunks, 6);
+        assert_eq!(p100.vad.hangover_ms, 1234);
+
+        let mut prev = p0;
+        for pct in 1..=100 {
+            let cur = resolve_audio_params(&AudioSettings {
+                wake_sensitivity_pct: pct,
+                barge_in_sensitivity_pct: pct,
+                ..AudioSettings::default()
+            });
+            assert!(cur.wake.wake_threshold < prev.wake.wake_threshold);
+            assert!(cur.wake.bias_prob < prev.wake.bias_prob);
+            assert!(cur.wake.min_rms < prev.wake.min_rms);
+            assert!(cur.wake.loose_threshold < prev.wake.loose_threshold);
+            assert!(cur.wake.loose_score > prev.wake.loose_score);
+            assert!(cur.barge_in.barge_in_rms < prev.barge_in.barge_in_rms);
+            assert!(cur.barge_in.barge_in_chunks <= prev.barge_in.barge_in_chunks);
+            prev = cur;
+        }
+    }
+
+    #[test]
+    fn effective_tts_gain_at_hour_handles_wrapping_non_wrapping_and_disabled() {
+        let mut s = AudioSettings {
+            tts_gain: 1.20,
+            night_volume_cap_enabled: false,
+            night_tts_gain: 0.55,
+            night_start_hour: 22,
+            night_end_hour: 7,
+            ..AudioSettings::default()
+        };
+        assert!((effective_tts_gain_at_hour(&s, 23) - 1.20).abs() < 1e-6);
+        assert!((effective_tts_gain_at_hour(&s, 2) - 1.20).abs() < 1e-6);
+
+        // Wrapping window 22..7
+        s.night_volume_cap_enabled = true;
+        assert!((effective_tts_gain_at_hour(&s, 21) - 1.20).abs() < 1e-6);
+        assert!((effective_tts_gain_at_hour(&s, 22) - 0.55).abs() < 1e-6);
+        assert!((effective_tts_gain_at_hour(&s, 0) - 0.55).abs() < 1e-6);
+        assert!((effective_tts_gain_at_hour(&s, 6) - 0.55).abs() < 1e-6);
+        assert!((effective_tts_gain_at_hour(&s, 7) - 1.20).abs() < 1e-6);
+
+        // Cap never boosts quieter daytime tts_gain
+        s.tts_gain = 0.40;
+        assert!((effective_tts_gain_at_hour(&s, 23) - 0.40).abs() < 1e-6);
+
+        // Non-wrapping window 1..6
+        s.tts_gain = 1.10;
+        s.night_start_hour = 1;
+        s.night_end_hour = 6;
+        assert!((effective_tts_gain_at_hour(&s, 0) - 1.10).abs() < 1e-6);
+        assert!((effective_tts_gain_at_hour(&s, 1) - 0.55).abs() < 1e-6);
+        assert!((effective_tts_gain_at_hour(&s, 5) - 0.55).abs() < 1e-6);
+        assert!((effective_tts_gain_at_hour(&s, 6) - 1.10).abs() < 1e-6);
+
+        // Equal start/end disables cap window
+        s.night_start_hour = 22;
+        s.night_end_hour = 22;
+        assert!((effective_tts_gain_at_hour(&s, 22) - 1.10).abs() < 1e-6);
     }
 }

@@ -17,8 +17,9 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use deck_audio_in::ChimeKind;
 use deck_core::{
-    extract_emotion_tag, is_safe_avatar_id, AssistantState, AvatarInfo, AvatarManifest, StateEvent,
-    TimerStatus, TrainingStatus, UiSnapshot, ALLOWED_EMOTIONS, API_VERSION,
+    extract_emotion_tag, is_safe_avatar_id, AssistantState, AudioSettingsPatch, AvatarInfo,
+    AvatarManifest, StateEvent, TimerStatus, TrainingStatus, UiSnapshot, ALLOWED_EMOTIONS,
+    API_VERSION,
 };
 use deck_harness::HarnessEvent;
 use deck_session::{detect_current_session, execute_switch_plan, plan_switch, SessionMode};
@@ -108,6 +109,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/voice/event", post(post_voice_event))
         .route("/api/voice/turn", post(post_voice_turn))
         .route("/api/voice/vad", get(get_voice_vad).post(post_voice_vad))
+        .route(
+            "/api/voice/settings",
+            get(get_voice_settings).post(post_voice_settings),
+        )
         .route("/api/timers", post(create_timer))
         .route("/api/timers/:id/pause", post(pause_timer))
         .route("/api/timers/:id/resume", post(resume_timer))
@@ -317,6 +322,23 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
         snapshot: state.snapshot().await,
     };
     if let Ok(payload) = serde_json::to_string(&init) {
+        if sender.send(Message::Text(payload)).await.is_err() {
+            return;
+        }
+    }
+
+    let (settings, params) = state.get_audio_settings().await;
+    let init_vad = WsMessage::VadConfig {
+        sensitivity_pct: params.vad.sensitivity_pct,
+        params: params.vad,
+    };
+    if let Ok(payload) = serde_json::to_string(&init_vad) {
+        if sender.send(Message::Text(payload)).await.is_err() {
+            return;
+        }
+    }
+    let init_audio = WsMessage::AudioSettings { settings, params };
+    if let Ok(payload) = serde_json::to_string(&init_audio) {
         if sender.send(Message::Text(payload)).await.is_err() {
             return;
         }
@@ -707,6 +729,26 @@ async fn post_voice_vad(
     Json(json!({
         "ok": true,
         "sensitivity_pct": sensitivity_pct,
+        "params": params,
+    }))
+}
+
+async fn get_voice_settings(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (settings, params) = state.get_audio_settings().await;
+    Json(json!({
+        "settings": settings,
+        "params": params,
+    }))
+}
+
+async fn post_voice_settings(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<AudioSettingsPatch>,
+) -> Json<Value> {
+    let (settings, params) = state.update_audio_settings(patch).await;
+    Json(json!({
+        "ok": true,
+        "settings": settings,
         "params": params,
     }))
 }
@@ -3891,5 +3933,202 @@ mod tests {
         let get_100_body = json_body(get_100).await;
         assert_eq!(get_100_body["sensitivity_pct"], 100);
         assert_eq!(get_100_body["params"]["sensitivity_pct"], 100);
+    }
+
+    async fn read_ws_text_frame(
+        stream: &mut tokio::net::TcpStream,
+    ) -> serde_json::Value {
+        use tokio::io::AsyncReadExt;
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(hdr[0] & 0x0f, 0x1, "expected text frame");
+        assert_eq!(hdr[1] & 0x80, 0, "server frames must be unmasked");
+        let len_code = hdr[1] & 0x7f;
+        let len = match len_code {
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).await.unwrap();
+                u16::from_be_bytes(ext) as usize
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).await.unwrap();
+                u64::from_be_bytes(ext) as usize
+            }
+            n => n as usize,
+        };
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).await.unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn voice_settings_get_patch_persistence_and_ws_initial_sync() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("deck-audio-settings-test-{unique}"));
+        let settings_path = dir.join("nested").join("audio_settings.json");
+
+        let cfg = AppConfig::default();
+        let harness = build_harness(&cfg.harness).unwrap();
+        let mut state = AppState::new(&cfg, harness, false);
+        {
+            let st = Arc::get_mut(&mut state).unwrap();
+            st.ui_state_path = None;
+            st.audio_settings_path = settings_path.clone();
+        }
+        let app = build_router(state);
+
+        // 1. Defaults on GET /api/voice/settings
+        let get_default = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/voice/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_default.status(), StatusCode::OK);
+        let def_body = json_body(get_default).await;
+        assert_eq!(def_body["settings"]["vad_sensitivity_pct"], 60);
+        assert_eq!(def_body["settings"]["wake_sensitivity_pct"], 60);
+        assert!(def_body["settings"]["hangover_ms_override"].is_null());
+        assert_eq!(def_body["settings"]["barge_in_enabled"], true);
+        assert_eq!(def_body["settings"]["barge_in_sensitivity_pct"], 50);
+        assert_eq!(def_body["settings"]["follow_up_window_secs"], 0);
+        assert_eq!(def_body["settings"]["night_volume_cap_enabled"], false);
+        assert_eq!(def_body["settings"]["night_start_hour"], 22);
+        assert_eq!(def_body["settings"]["night_end_hour"], 7);
+
+        // 2. Partial POST updates specified fields while preserving untouched fields
+        let patch = json!({
+            "wake_sensitivity_pct": 80,
+            "hangover_ms_override": 1200,
+            "barge_in_enabled": false,
+            "follow_up_window_secs": 8,
+            "asr_hotwords": ["  花花 ", "", "开灯", "花花", "台灯"],
+            "tts_gain": 1.35,
+            "night_volume_cap_enabled": true,
+            "night_tts_gain": 0.45,
+            "night_start_hour": 23,
+            "night_end_hour": 6
+        });
+        let post_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(patch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        let post_body = json_body(post_resp).await;
+        assert_eq!(post_body["ok"], true);
+        assert_eq!(post_body["settings"]["vad_sensitivity_pct"], 60);
+        assert_eq!(post_body["settings"]["wake_sensitivity_pct"], 80);
+        assert_eq!(post_body["settings"]["hangover_ms_override"], 1200);
+        assert_eq!(post_body["params"]["vad"]["hangover_ms"], 1200);
+        assert_eq!(post_body["settings"]["barge_in_enabled"], false);
+        assert_eq!(post_body["params"]["barge_in"]["enabled"], false);
+        assert_eq!(post_body["settings"]["barge_in_sensitivity_pct"], 50);
+        assert_eq!(post_body["settings"]["follow_up_window_secs"], 8);
+        assert_eq!(
+            post_body["settings"]["asr_hotwords"],
+            json!(["花花", "开灯", "台灯"])
+        );
+        assert_eq!(post_body["params"]["asr_prompt"], "花花，开灯，台灯");
+        assert!((post_body["settings"]["tts_gain"].as_f64().unwrap() - 1.35).abs() < 1e-5);
+        assert_eq!(post_body["settings"]["night_volume_cap_enabled"], true);
+        assert!((post_body["settings"]["night_tts_gain"].as_f64().unwrap() - 0.45).abs() < 1e-5);
+        assert_eq!(post_body["settings"]["night_start_hour"], 23);
+        assert_eq!(post_body["settings"]["night_end_hour"], 6);
+
+        // 3. Clearing hangover_ms_override with explicit null restores curve hangover
+        let clear_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/settings")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"hangover_ms_override":null}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let clear_body = json_body(clear_resp).await;
+        assert!(clear_body["settings"]["hangover_ms_override"].is_null());
+        assert_eq!(clear_body["params"]["vad"]["hangover_ms"], 720);
+        assert_eq!(clear_body["settings"]["wake_sensitivity_pct"], 80);
+
+        // 4. Atomic persistence round-trip
+        let loaded = crate::state::load_audio_settings(&settings_path, 25);
+        assert_eq!(loaded.wake_sensitivity_pct, 80);
+        assert_eq!(loaded.hangover_ms_override, None);
+        assert!(!loaded.barge_in_enabled);
+        assert_eq!(loaded.follow_up_window_secs, 8);
+        assert_eq!(loaded.asr_hotwords, vec!["花花", "开灯", "台灯"]);
+        assert!(loaded.night_volume_cap_enabled);
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(dir.join("nested"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty());
+
+        let mut manual_saved = loaded.clone();
+        manual_saved.follow_up_window_secs = 12;
+        crate::state::save_audio_settings(&settings_path, &manual_saved).unwrap();
+        assert_eq!(
+            crate::state::load_audio_settings(&settings_path, 25).follow_up_window_secs,
+            12
+        );
+
+        // 5. Initial WS connect receives snapshot -> vad_config -> audio_settings without POST
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp_buf.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).await.unwrap();
+            resp_buf.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&resp_buf);
+        assert!(head.contains("101 Switching Protocols"), "{head}");
+
+        let msg1 = read_ws_text_frame(&mut stream).await;
+        let msg2 = read_ws_text_frame(&mut stream).await;
+        let msg3 = read_ws_text_frame(&mut stream).await;
+        assert_eq!(msg1["type"], "snapshot");
+        assert_eq!(msg2["type"], "vad_config");
+        assert_eq!(msg2["sensitivity_pct"], 60);
+        assert_eq!(msg3["type"], "audio_settings");
+        assert_eq!(msg3["settings"]["wake_sensitivity_pct"], 80);
+        assert_eq!(msg3["settings"]["barge_in_enabled"], false);
+        assert_eq!(msg3["params"]["asr_prompt"], "花花，开灯，台灯");
+
+        drop(stream);
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

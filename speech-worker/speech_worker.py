@@ -220,7 +220,149 @@ def _initial_vad_config() -> dict[str, float | int]:
 
 
 _VAD_CONFIG_LOCK = threading.Lock()
+_AUDIO_SETTINGS_LOCK = threading.Lock()
 _LIVE_VAD_CONFIG: dict[str, float | int] = _initial_vad_config()
+
+_DEFAULT_ASR_HOTWORDS = [
+    "花花",
+    "开灯",
+    "关灯",
+    "看看灯",
+    "天气",
+    "Home Assistant",
+    "Steam Deck",
+    "Wi-Fi",
+    "客厅",
+    "卧室",
+    "厨房",
+]
+
+
+def _clamp_asr_hotwords(raw: Any) -> list[str] | None:
+    if not isinstance(raw, list):
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            return None
+        trimmed = item.strip()
+        if not trimmed or trimmed in seen:
+            continue
+        seen.add(trimmed)
+        out.append(trimmed)
+    return out
+
+
+def wake_params_from_sensitivity(pct: float) -> dict[str, float | int]:
+    num = _finite_number(pct)
+    if num is None:
+        raise ValueError(f"invalid wake_sensitivity_pct: {pct!r}")
+    clamped = _round_half_up(max(0.0, min(100.0, num)))
+    s = clamped / 100.0
+    return {
+        "sensitivity_pct": clamped,
+        "wake_threshold": 0.16 - 0.14 * s,
+        "bias_prob": 0.40 - 0.34 * s,
+        "min_rms": 0.005 - 0.0042 * s,
+        "loose_threshold": 0.05 - 0.035 * s,
+        "loose_score": 2.6 + 1.4 * s,
+    }
+
+
+def barge_in_params_from_sensitivity(pct: float, enabled: bool = True) -> dict[str, float | int | bool]:
+    num = _finite_number(pct)
+    if num is None:
+        raise ValueError(f"invalid barge_in_sensitivity_pct: {pct!r}")
+    clamped = _round_half_up(max(0.0, min(100.0, num)))
+    s = clamped / 100.0
+    return {
+        "enabled": bool(enabled),
+        "sensitivity_pct": clamped,
+        "barge_in_rms": 0.16 - 0.12 * s,
+        "barge_in_chunks": _round_half_up(20.0 - 14.0 * s),
+    }
+
+
+def _copy_audio_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    settings = dict(cfg["settings"])
+    settings["asr_hotwords"] = list(settings["asr_hotwords"])
+    params = dict(cfg["params"])
+    params["vad"] = dict(params["vad"])
+    params["wake"] = dict(params["wake"])
+    params["barge_in"] = dict(params["barge_in"])
+    return {"settings": settings, "params": params}
+
+
+def _initial_audio_settings() -> dict[str, Any]:
+    vad = dict(_LIVE_VAD_CONFIG)
+    raw_hotwords = [p.strip() for p in re.split(r"[，,]", ASR_QWEN_PROMPT) if p.strip()]
+    hotwords = _clamp_asr_hotwords(raw_hotwords)
+    if hotwords is None:
+        hotwords = list(_DEFAULT_ASR_HOTWORDS)
+    gain_num = _finite_number(TTS_QWEN_GAIN)
+    tts_gain = max(0.2, min(2.0, gain_num)) if gain_num is not None else 1.10
+    wake_thr = _finite_number(float(DUALMIC_THRESHOLD)) if DUALMIC_THRESHOLD else None
+    wake_min_rms = _finite_number(float(DUALMIC_MIN_RMS)) if DUALMIC_MIN_RMS else None
+    settings: dict[str, Any] = {
+        "vad_sensitivity_pct": int(vad["sensitivity_pct"]),
+        "wake_sensitivity_pct": 60,
+        "hangover_ms_override": None,
+        "barge_in_enabled": True,
+        "barge_in_sensitivity_pct": 50,
+        "follow_up_window_secs": 0,
+        "asr_hotwords": hotwords,
+        "tts_gain": tts_gain,
+        "night_volume_cap_enabled": False,
+        "night_tts_gain": 0.55,
+        "night_start_hour": 22,
+        "night_end_hour": 7,
+    }
+    params: dict[str, Any] = {
+        "vad": vad,
+        "wake": {
+            "sensitivity_pct": 60,
+            "wake_threshold": wake_thr if (wake_thr is not None and wake_thr > 0.0) else 0.06,
+            "bias_prob": float(DUALMIC_BIAS_PROB),
+            "min_rms": wake_min_rms if (wake_min_rms is not None and wake_min_rms >= 0.0) else 0.002,
+            "loose_threshold": float(KWS_LOOSE_THRESHOLD),
+            "loose_score": float(KWS_LOOSE_SCORE),
+        },
+        "barge_in": {
+            "enabled": True,
+            "sensitivity_pct": 50,
+            "barge_in_rms": float(BARGE_IN_RMS),
+            "barge_in_chunks": max(1, int(BARGE_IN_CHUNKS)),
+        },
+        "follow_up_window_secs": 0,
+        "asr_prompt": ASR_QWEN_PROMPT if ASR_QWEN_PROMPT else "，".join(hotwords),
+        "tts_gain": tts_gain,
+        "night_volume_cap_enabled": False,
+        "night_tts_gain": 0.55,
+        "night_start_hour": 22,
+        "night_end_hour": 7,
+    }
+    return {"settings": settings, "params": params}
+
+
+_LIVE_AUDIO_SETTINGS: dict[str, Any] = _initial_audio_settings()
+
+_AUDIO_SETTINGS_KEYS = frozenset(
+    {
+        "vad_sensitivity_pct",
+        "wake_sensitivity_pct",
+        "hangover_ms_override",
+        "barge_in_enabled",
+        "barge_in_sensitivity_pct",
+        "follow_up_window_secs",
+        "asr_hotwords",
+        "tts_gain",
+        "night_volume_cap_enabled",
+        "night_tts_gain",
+        "night_start_hour",
+        "night_end_hour",
+    }
+)
 
 
 def get_live_vad_config() -> dict[str, float | int]:
@@ -229,16 +371,13 @@ def get_live_vad_config() -> dict[str, float | int]:
         return dict(_LIVE_VAD_CONFIG)
 
 
-def _apply_vad_config_checked(payload: Any) -> tuple[dict[str, float | int], bool]:
-    if not isinstance(payload, dict):
-        return get_live_vad_config(), False
-    params_obj = payload.get("params") if isinstance(payload.get("params"), dict) else payload
-    pct_num = _finite_number(payload.get("sensitivity_pct"))
-    if pct_num is None and params_obj is not payload:
-        pct_num = _finite_number(params_obj.get("sensitivity_pct"))
-    if pct_num is None:
-        return get_live_vad_config(), False
+def get_live_audio_settings() -> dict[str, Any]:
+    """Return a thread-safe deep copy of the active audio settings and resolved params."""
+    with _AUDIO_SETTINGS_LOCK:
+        return _copy_audio_settings(_LIVE_AUDIO_SETTINGS)
 
+
+def _normalize_vad_dict(params_obj: dict[str, Any], pct_num: float) -> dict[str, float | int]:
     fallback = vad_params_from_sensitivity(pct_num)
     next_cfg: dict[str, float | int] = {"sensitivity_pct": fallback["sensitivity_pct"]}
 
@@ -261,17 +400,210 @@ def _apply_vad_config_checked(payload: Any) -> tuple[dict[str, float | int], boo
     for key in ("min_speech_ms", "hangover_ms"):
         val = _finite_number(params_obj.get(key))
         next_cfg[key] = _round_half_up(val) if (val is not None and val > 0.0) else fallback[key]
+    return next_cfg
 
-    with _VAD_CONFIG_LOCK:
-        _LIVE_VAD_CONFIG.clear()
-        _LIVE_VAD_CONFIG.update(next_cfg)
-        return dict(_LIVE_VAD_CONFIG), True
+
+def _apply_vad_config_checked(payload: Any) -> tuple[dict[str, float | int], bool]:
+    if not isinstance(payload, dict):
+        return get_live_vad_config(), False
+    params_obj = payload.get("params") if isinstance(payload.get("params"), dict) else payload
+    pct_num = _finite_number(payload.get("sensitivity_pct"))
+    if pct_num is None and params_obj is not payload:
+        pct_num = _finite_number(params_obj.get("sensitivity_pct"))
+    if pct_num is None:
+        return get_live_vad_config(), False
+
+    next_cfg = _normalize_vad_dict(params_obj, pct_num)
+    with _AUDIO_SETTINGS_LOCK:
+        with _VAD_CONFIG_LOCK:
+            _LIVE_VAD_CONFIG.clear()
+            _LIVE_VAD_CONFIG.update(next_cfg)
+            snapshot = dict(_LIVE_VAD_CONFIG)
+        _LIVE_AUDIO_SETTINGS["settings"]["vad_sensitivity_pct"] = int(snapshot["sensitivity_pct"])
+        _LIVE_AUDIO_SETTINGS["params"]["vad"] = dict(snapshot)
+        return snapshot, True
 
 
 def apply_vad_config(payload: dict[str, Any]) -> dict[str, float | int]:
     """Validate and apply a vad_config payload to the live config, ignoring malformed inputs."""
     cfg, _ = _apply_vad_config_checked(payload)
     return cfg
+
+
+def _apply_audio_settings_checked(payload: Any) -> tuple[dict[str, Any], bool]:
+    if not isinstance(payload, dict):
+        return get_live_audio_settings(), False
+
+    raw_settings = payload.get("settings")
+    raw_params = payload.get("params")
+    if "settings" in payload and not isinstance(raw_settings, dict):
+        return get_live_audio_settings(), False
+    if "params" in payload and not isinstance(raw_params, dict):
+        return get_live_audio_settings(), False
+
+    settings_obj: dict[str, Any] = raw_settings if isinstance(raw_settings, dict) else {}
+    params_obj: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+    if not settings_obj and not params_obj:
+        if not any(k in payload for k in _AUDIO_SETTINGS_KEYS):
+            return get_live_audio_settings(), False
+        settings_obj = payload
+
+    with _AUDIO_SETTINGS_LOCK:
+        cur_settings = dict(_LIVE_AUDIO_SETTINGS["settings"])
+        cur_settings["asr_hotwords"] = list(cur_settings["asr_hotwords"])
+        cur_params = _LIVE_AUDIO_SETTINGS["params"]
+        updated_any = False
+
+        for pct_key in ("vad_sensitivity_pct", "wake_sensitivity_pct", "barge_in_sensitivity_pct"):
+            if pct_key in settings_obj:
+                num = _finite_number(settings_obj[pct_key])
+                if num is not None:
+                    cur_settings[pct_key] = _round_half_up(max(0.0, min(100.0, num)))
+                    updated_any = True
+
+        if "hangover_ms_override" in settings_obj:
+            raw_ov = settings_obj["hangover_ms_override"]
+            if raw_ov is None:
+                cur_settings["hangover_ms_override"] = None
+                updated_any = True
+            else:
+                num = _finite_number(raw_ov)
+                if num is not None:
+                    cur_settings["hangover_ms_override"] = _round_half_up(max(300.0, min(1500.0, num)))
+                    updated_any = True
+
+        for bool_key in ("barge_in_enabled", "night_volume_cap_enabled"):
+            if bool_key in settings_obj and isinstance(settings_obj[bool_key], bool):
+                cur_settings[bool_key] = settings_obj[bool_key]
+                updated_any = True
+
+        if "follow_up_window_secs" in settings_obj:
+            num = _finite_number(settings_obj["follow_up_window_secs"])
+            if num is not None:
+                cur_settings["follow_up_window_secs"] = _round_half_up(max(0.0, min(15.0, num)))
+                updated_any = True
+
+        hotwords_updated = False
+        if "asr_hotwords" in settings_obj:
+            cleaned = _clamp_asr_hotwords(settings_obj["asr_hotwords"])
+            if cleaned is not None:
+                cur_settings["asr_hotwords"] = cleaned
+                hotwords_updated = True
+                updated_any = True
+
+        if "tts_gain" in settings_obj:
+            num = _finite_number(settings_obj["tts_gain"])
+            if num is not None:
+                cur_settings["tts_gain"] = max(0.2, min(2.0, num))
+                updated_any = True
+
+        if "night_tts_gain" in settings_obj:
+            num = _finite_number(settings_obj["night_tts_gain"])
+            if num is not None:
+                cur_settings["night_tts_gain"] = max(0.1, min(1.5, num))
+                updated_any = True
+
+        for hour_key in ("night_start_hour", "night_end_hour"):
+            if hour_key in settings_obj:
+                num = _finite_number(settings_obj[hour_key])
+                if num is not None:
+                    cur_settings[hour_key] = _round_half_up(max(0.0, min(23.0, num)))
+                    updated_any = True
+
+        raw_vad = params_obj.get("vad") if isinstance(params_obj.get("vad"), dict) else None
+        raw_wake = params_obj.get("wake") if isinstance(params_obj.get("wake"), dict) else None
+        raw_barge = params_obj.get("barge_in") if isinstance(params_obj.get("barge_in"), dict) else None
+
+        if not updated_any and raw_vad is None and raw_wake is None and raw_barge is None:
+            return _copy_audio_settings(_LIVE_AUDIO_SETTINGS), False
+
+        vad_next = (
+            _normalize_vad_dict(raw_vad, float(cur_settings["vad_sensitivity_pct"]))
+            if raw_vad is not None
+            else vad_params_from_sensitivity(float(cur_settings["vad_sensitivity_pct"]))
+        )
+        if cur_settings["hangover_ms_override"] is not None:
+            vad_next["hangover_ms"] = int(cur_settings["hangover_ms_override"])
+
+        wake_next = wake_params_from_sensitivity(float(cur_settings["wake_sensitivity_pct"]))
+        if raw_wake is not None:
+            for key, min_val in (
+                ("wake_threshold", 1e-6),
+                ("bias_prob", 0.0),
+                ("min_rms", 0.0),
+                ("loose_threshold", 1e-6),
+                ("loose_score", 1e-6),
+            ):
+                val = _finite_number(raw_wake.get(key))
+                if val is not None and val >= min_val:
+                    wake_next[key] = val
+
+        barge_next = barge_in_params_from_sensitivity(
+            float(cur_settings["barge_in_sensitivity_pct"]),
+            enabled=bool(cur_settings["barge_in_enabled"]),
+        )
+        if raw_barge is not None:
+            if isinstance(raw_barge.get("enabled"), bool):
+                barge_next["enabled"] = raw_barge["enabled"]
+                cur_settings["barge_in_enabled"] = raw_barge["enabled"]
+            rms_val = _finite_number(raw_barge.get("barge_in_rms"))
+            if rms_val is not None and rms_val > 0.0:
+                barge_next["barge_in_rms"] = rms_val
+            chunks_val = _finite_number(raw_barge.get("barge_in_chunks"))
+            if chunks_val is not None and chunks_val >= 1.0:
+                barge_next["barge_in_chunks"] = _round_half_up(chunks_val)
+
+        if hotwords_updated:
+            asr_prompt = "，".join(cur_settings["asr_hotwords"])
+        elif isinstance(params_obj.get("asr_prompt"), str):
+            asr_prompt = params_obj["asr_prompt"].strip()
+        else:
+            asr_prompt = str(cur_params["asr_prompt"])
+
+        next_bundle = {
+            "settings": cur_settings,
+            "params": {
+                "vad": vad_next,
+                "wake": wake_next,
+                "barge_in": barge_next,
+                "follow_up_window_secs": int(cur_settings["follow_up_window_secs"]),
+                "asr_prompt": asr_prompt,
+                "tts_gain": float(cur_settings["tts_gain"]),
+                "night_volume_cap_enabled": bool(cur_settings["night_volume_cap_enabled"]),
+                "night_tts_gain": float(cur_settings["night_tts_gain"]),
+                "night_start_hour": int(cur_settings["night_start_hour"]),
+                "night_end_hour": int(cur_settings["night_end_hour"]),
+            },
+        }
+        _LIVE_AUDIO_SETTINGS.clear()
+        _LIVE_AUDIO_SETTINGS.update(next_bundle)
+        with _VAD_CONFIG_LOCK:
+            _LIVE_VAD_CONFIG.clear()
+            _LIVE_VAD_CONFIG.update(vad_next)
+        return _copy_audio_settings(_LIVE_AUDIO_SETTINGS), True
+
+
+def apply_audio_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate and apply an audio_settings payload, updating both VAD and audio state."""
+    cfg, _ = _apply_audio_settings_checked(payload)
+    return cfg
+
+
+def effective_qwen_tts_gain(hour: int | None = None) -> float:
+    """Return active Qwen TTS gain honoring night volume cap at the given local hour."""
+    p = get_live_audio_settings()["params"]
+    base_gain = float(p["tts_gain"])
+    if not p["night_volume_cap_enabled"]:
+        return base_gain
+    start = int(p["night_start_hour"]) % 24
+    end = int(p["night_end_hour"]) % 24
+    if start == end:
+        return base_gain
+    h = int(time.localtime().tm_hour if hour is None else hour) % 24
+    in_night = (start <= h < end) if start < end else (h >= start or h < end)
+    if in_night:
+        return min(base_gain, float(p["night_tts_gain"]))
+    return base_gain
 
 
 def select_hybrid_tier(
@@ -684,7 +1016,7 @@ def transcribe_qwen_http(
         return ""
     url_base = (ASR_QWEN_URL if base_url is None else base_url).rstrip("/")
     lang = ASR_QWEN_LANG if language is None else language
-    pr = ASR_QWEN_PROMPT if prompt is None else prompt
+    pr = str(get_live_audio_settings()["params"]["asr_prompt"]) if prompt is None else prompt
     to = ASR_QWEN_TIMEOUT if timeout is None else timeout
     wav_bytes = encode_wav_s16_bytes(arr, SAMPLE_RATE)
     body, content_type = build_multipart_transcription(wav_bytes, language=lang, prompt=pr)
@@ -701,14 +1033,14 @@ def transcribe_qwen_http(
     return payload["text"].strip()
 
 
-def transcribe_utterance(asr, audio_16k: np.ndarray) -> tuple[str, str]:
+def transcribe_utterance(asr, audio_16k: np.ndarray, *, prompt: str | None = None) -> tuple[str, str]:
     """Transcribe preprocessed 16 kHz utterance via Qwen3-ASR HTTP or local SenseVoice."""
     arr = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
     if arr.size == 0:
         return "", "sensevoice"
     if ASR_ENGINE == "qwen":
         try:
-            return transcribe_qwen_http(arr), "qwen"
+            return transcribe_qwen_http(arr, prompt=prompt), "qwen"
         except Exception as exc:
             log.warning("[asr] qwen fallback -> sensevoice: %s", exc)
     if asr is None:
@@ -890,15 +1222,74 @@ def should_trigger_external_listen(prev_state: str | None, new_state: str) -> bo
 class ExternalStateWsWatcher:
     """Minimal stdlib RFC6455 client watching ws://127.0.0.1:8930/ws for external wakes."""
 
-    def __init__(self, ws_url: str, on_external_listen: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        ws_url: str,
+        on_external_listen: Callable[[], None],
+        on_audio_settings: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self._ws_url = ws_url
         self._on_external_listen = on_external_listen
+        self._on_audio_settings = on_audio_settings
         self._stop_ev = threading.Event()
         self._in_turn = False
         self._ignore_until = 0.0
         self._sock: socket.socket | None = None
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._loop, name="daemon-ws", daemon=True)
+
+    def _handle_message(self, msg: dict[str, Any], prev_state: str | None) -> str | None:
+        mtype = msg.get("type")
+        if mtype == "vad_config":
+            cfg, applied = _apply_vad_config_checked(msg)
+            if applied:
+                log.info(
+                    "[vad] updated sensitivity=%d%% start=%.2f keep=%.2f rms=%.4f min_ms=%d hangover_ms=%d",
+                    cfg["sensitivity_pct"],
+                    cfg["start_threshold"],
+                    cfg["keep_threshold"],
+                    cfg["speech_rms_threshold"],
+                    cfg["min_speech_ms"],
+                    cfg["hangover_ms"],
+                )
+            return prev_state
+        if mtype == "audio_settings":
+            audio_cfg, applied = _apply_audio_settings_checked(msg)
+            if applied:
+                s = audio_cfg["settings"]
+                p = audio_cfg["params"]
+                log.info(
+                    "[audio] updated vad=%d%% wake=%d%% hangover=%s barge_in=%s(%d%%) followup=%ds hotwords=%d tts_gain=%.2f night_cap=%s(%.2f %02d-%02d)",
+                    s["vad_sensitivity_pct"],
+                    s["wake_sensitivity_pct"],
+                    s["hangover_ms_override"] if s["hangover_ms_override"] is not None else "auto",
+                    "on" if p["barge_in"]["enabled"] else "off",
+                    s["barge_in_sensitivity_pct"],
+                    s["follow_up_window_secs"],
+                    len(s["asr_hotwords"]),
+                    p["tts_gain"],
+                    "on" if p["night_volume_cap_enabled"] else "off",
+                    p["night_tts_gain"],
+                    p["night_start_hour"],
+                    p["night_end_hour"],
+                )
+                if self._on_audio_settings is not None:
+                    try:
+                        self._on_audio_settings(audio_cfg)
+                    except Exception as exc:
+                        log.warning("[audio] on_audio_settings callback failed: %s", exc)
+            return prev_state
+        new_state: str | None = None
+        if mtype == "snapshot" and isinstance(msg.get("snapshot"), dict):
+            new_state = str(msg["snapshot"].get("assistant_state", "")).lower()
+        elif mtype == "audio_tick":
+            new_state = str(msg.get("assistant_state", "")).lower()
+        if new_state:
+            if should_trigger_external_listen(prev_state, new_state):
+                if not self._should_ignore_external():
+                    self._on_external_listen()
+            return new_state
+        return prev_state
 
     def start(self) -> None:
         self._thread.start()
@@ -1063,30 +1454,7 @@ class ExternalStateWsWatcher:
                             continue
                         if not isinstance(msg, dict):
                             continue
-                        mtype = msg.get("type")
-                        if mtype == "vad_config":
-                            cfg, applied = _apply_vad_config_checked(msg)
-                            if applied:
-                                log.info(
-                                    "[vad] updated sensitivity=%d%% start=%.2f keep=%.2f rms=%.4f min_ms=%d hangover_ms=%d",
-                                    cfg["sensitivity_pct"],
-                                    cfg["start_threshold"],
-                                    cfg["keep_threshold"],
-                                    cfg["speech_rms_threshold"],
-                                    cfg["min_speech_ms"],
-                                    cfg["hangover_ms"],
-                                )
-                            continue
-                        new_state: str | None = None
-                        if mtype == "snapshot" and isinstance(msg.get("snapshot"), dict):
-                            new_state = str(msg["snapshot"].get("assistant_state", "")).lower()
-                        elif mtype == "audio_tick":
-                            new_state = str(msg.get("assistant_state", "")).lower()
-                        if new_state:
-                            if should_trigger_external_listen(prev_state, new_state):
-                                if not self._should_ignore_external():
-                                    self._on_external_listen()
-                            prev_state = new_state
+                        prev_state = self._handle_message(msg, prev_state)
             except Exception as exc:
                 if not self._stop_ev.is_set():
                     log.debug("[ws] disconnected (%s); retrying in %.1fs", exc, backoff)
@@ -1244,9 +1612,15 @@ def build_kws():
     )
 
 
-def build_kws_loose():
+def build_kws_loose(
+    loose_score: float | None = None,
+    loose_threshold: float | None = None,
+):
     """Build looser second-tier KWS reusing KEYWORDS_FILE tokens/sandhi list."""
     assert sherpa_onnx is not None
+    wake_p = get_live_audio_settings()["params"]["wake"]
+    score = float(wake_p["loose_score"] if loose_score is None else loose_score)
+    threshold = float(wake_p["loose_threshold"] if loose_threshold is None else loose_threshold)
     pick = lambda pat, alt: next(KWS_DIR.glob(pat), None) or next(KWS_DIR.glob(alt))
     out_lines: list[str] = []
     for raw in KEYWORDS_FILE.read_text(encoding="utf-8").splitlines():
@@ -1256,9 +1630,9 @@ def build_kws_loose():
         rewritten = []
         for tok in line.split():
             if tok.startswith(":"):
-                rewritten.append(f":{KWS_LOOSE_SCORE:.2f}")
+                rewritten.append(f":{score:.2f}")
             elif tok.startswith("#"):
-                rewritten.append(f"#{KWS_LOOSE_THRESHOLD:.2f}")
+                rewritten.append(f"#{threshold:.2f}")
             else:
                 rewritten.append(tok)
         out_lines.append(" ".join(rewritten))
@@ -1266,8 +1640,8 @@ def build_kws_loose():
     loose_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
     log.info(
         "[init] loading loose KWS tier (score=%.2f, thr=%.2f)",
-        KWS_LOOSE_SCORE,
-        KWS_LOOSE_THRESHOLD,
+        score,
+        threshold,
     )
     return sherpa_onnx.KeywordSpotter(
         tokens=str(KWS_DIR / "tokens.txt"),
@@ -1277,8 +1651,8 @@ def build_kws_loose():
         num_threads=2,
         max_active_paths=8,
         keywords_file=str(loose_path),
-        keywords_score=KWS_LOOSE_SCORE,
-        keywords_threshold=KWS_LOOSE_THRESHOLD,
+        keywords_score=score,
+        keywords_threshold=threshold,
         provider="cpu",
     )
 
@@ -1493,7 +1867,8 @@ def fetch_qwen_pcm(text: str, timeout: float = TTS_QWEN_TIMEOUT) -> tuple[bytes,
         raise
     if not raw or len(raw) % 2 != 0:
         raise RuntimeError(f"invalid qwen PCM length={len(raw)}")
-    pcm = apply_pcm_gain_s16(declick_leading_pcm(raw, sr=TTS_QWEN_SR), gain=TTS_QWEN_GAIN)
+    gain = effective_qwen_tts_gain()
+    pcm = apply_pcm_gain_s16(declick_leading_pcm(raw, sr=TTS_QWEN_SR), gain=gain)
     if not pcm or len(pcm) % 2 != 0:
         raise RuntimeError(f"invalid processed qwen PCM length={len(pcm)}")
     return pcm, TTS_QWEN_SR, "qwen"
@@ -1509,6 +1884,7 @@ def stream_qwen_pcm(
         return
     ensure_qwen_voice_registered(TTS_QWEN_URL, TTS_QWEN_VOICE, TTS_QWEN_DIR)
     req = _qwen_speech_request(text)
+    gain = effective_qwen_tts_gain()
     min_head = int(TTS_QWEN_SR * 0.08) * 2
     head_buf = bytearray()
     head_emitted = False
@@ -1533,7 +1909,7 @@ def stream_qwen_pcm(
                     if len(head_buf) >= min_head:
                         chunk = apply_pcm_gain_s16(
                             declick_leading_pcm(bytes(head_buf), sr=TTS_QWEN_SR),
-                            gain=TTS_QWEN_GAIN,
+                            gain=gain,
                         )
                         head_emitted = True
                         head_buf.clear()
@@ -1541,7 +1917,7 @@ def stream_qwen_pcm(
                             emitted_any = True
                             yield chunk, TTS_QWEN_SR, "qwen"
                 else:
-                    chunk = apply_pcm_gain_s16(data, gain=TTS_QWEN_GAIN)
+                    chunk = apply_pcm_gain_s16(data, gain=gain)
                     if chunk:
                         emitted_any = True
                         yield chunk, TTS_QWEN_SR, "qwen"
@@ -1551,7 +1927,7 @@ def stream_qwen_pcm(
             if head_buf:
                 chunk = apply_pcm_gain_s16(
                     declick_leading_pcm(bytes(head_buf), sr=TTS_QWEN_SR),
-                    gain=TTS_QWEN_GAIN,
+                    gain=gain,
                 )
                 head_buf.clear()
                 if chunk:
@@ -2065,13 +2441,71 @@ def verify_hybrid_stereo_kws(
 class DualMicWakeWatcher:
     """Manages standalone `deck-wake-dualmic` subprocess and exposes wake events."""
 
-    def __init__(self, suppress_check: Callable[[], bool] | None = None) -> None:
+    def __init__(
+        self,
+        suppress_check: Callable[[], bool] | None = None,
+        threshold: float | None = None,
+        min_rms: float | None = None,
+    ) -> None:
+        wake_p = get_live_audio_settings()["params"]["wake"]
         self._suppress_check = suppress_check
         self._suppressed = threading.Event()
         self._stop_ev = threading.Event()
+        self._restart_requested = threading.Event()
         self._q: queue.Queue[str] = queue.Queue()
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self._threshold = float(wake_p["wake_threshold"] if threshold is None else threshold)
+        self._min_rms = float(wake_p["min_rms"] if min_rms is None else min_rms)
+
+    def _build_cmd(self) -> list[str]:
+        with self._lock:
+            thr = self._threshold
+            min_rms = self._min_rms
+        return [
+            DUALMIC_PYTHON,
+            "-u",
+            DUALMIC_BIN,
+            "--model",
+            DUALMIC_MODEL,
+            "--source",
+            DUALMIC_SOURCE,
+            "--threshold",
+            f"{thr:.4f}",
+            "--patience",
+            str(DUALMIC_PATIENCE),
+            "--cooldown-ms",
+            str(DUALMIC_COOLDOWN_MS),
+            "--min-rms",
+            f"{min_rms:.5f}",
+        ]
+
+    def update_thresholds(self, threshold: float, min_rms: float) -> bool:
+        """Update dualmic threshold/min_rms and restart child only on meaningful change."""
+        thr_num = _finite_number(threshold)
+        rms_num = _finite_number(min_rms)
+        if thr_num is None or rms_num is None or thr_num <= 0.0 or rms_num < 0.0:
+            return False
+        with self._lock:
+            if abs(thr_num - self._threshold) < 1e-4 and abs(rms_num - self._min_rms) < 1e-5:
+                return False
+            self._threshold = thr_num
+            self._min_rms = rms_num
+            p = self._proc
+            should_restart = p is not None and p.poll() is None
+            if should_restart:
+                self._restart_requested.set()
+        if should_restart and p is not None:
+            log.info(
+                "[dualmic] thresholds updated (thr=%.4f min_rms=%.5f); restarting detector",
+                thr_num,
+                rms_num,
+            )
+            try:
+                p.terminate()
+            except Exception:
+                pass
+        return True
 
     def set_suppressed(self, value: bool) -> None:
         if value:
@@ -2127,25 +2561,9 @@ class DualMicWakeWatcher:
             pass
 
     def _loop(self) -> None:
-        cmd = [
-            DUALMIC_PYTHON,
-            "-u",
-            DUALMIC_BIN,
-            "--model",
-            DUALMIC_MODEL,
-            "--source",
-            DUALMIC_SOURCE,
-            "--threshold",
-            str(DUALMIC_THRESHOLD),
-            "--patience",
-            str(DUALMIC_PATIENCE),
-            "--cooldown-ms",
-            str(DUALMIC_COOLDOWN_MS),
-            "--min-rms",
-            str(DUALMIC_MIN_RMS),
-        ]
         backoff = 1.0
         while not self._stop_ev.is_set():
+            cmd = self._build_cmd()
             log.info("[init] launching dualmic wake detector: %s", " ".join(cmd))
             try:
                 proc = subprocess.Popen(
@@ -2190,6 +2608,10 @@ class DualMicWakeWatcher:
                             proc.kill()
                     self._proc = None
             if not self._stop_ev.is_set():
+                if self._restart_requested.is_set():
+                    self._restart_requested.clear()
+                    backoff = 1.0
+                    continue
                 log.warning("[dualmic] exited unexpectedly; restarting in %.1fs", backoff)
                 time.sleep(backoff)
                 backoff = min(5.0, backoff * 2.0)
@@ -2200,9 +2622,11 @@ def capture_command(
     mic: Mic,
     events: DaemonEventPoster,
     ack_ev: threading.Event | None = None,
+    onset_timeout_secs: float | None = None,
 ) -> tuple[np.ndarray | None, float | None]:
     """Capture command via Path A hysteresis VAD while slicing raw post-AEC audio from Path B."""
     vad_cfg = get_live_vad_config()
+    onset_timeout = ONSET_TIMEOUT_SECS if onset_timeout_secs is None else float(onset_timeout_secs)
     speech_rms_threshold = float(vad_cfg["speech_rms_threshold"])
     ring_cap = max(3 * SAMPLE_RATE, int((MAX_UTTERANCE_SECS + 1.0) * SAMPLE_RATE))
     path_b = PathBRingBuffer(ring_cap)
@@ -2241,9 +2665,9 @@ def capture_command(
             events.post("speech_start", source="vad")
         elif event == "blip":
             log.info("[vad] ignored short blip -> continuing listen")
-            if now - t0 >= ONSET_TIMEOUT_SECS:
+            if now - t0 >= onset_timeout:
                 vad_end = time.monotonic()
-                log.info("[vad] onset timeout (%.1fs)", ONSET_TIMEOUT_SECS)
+                log.info("[vad] onset timeout (%.1fs)", onset_timeout)
                 break
         elif event == "end" and span is not None:
             vad_end = time.monotonic()
@@ -2254,9 +2678,9 @@ def capture_command(
             )
             break
         elif event == "idle":
-            if now - t0 >= ONSET_TIMEOUT_SECS:
+            if now - t0 >= onset_timeout:
                 vad_end = time.monotonic()
-                log.info("[vad] onset timeout (%.1fs)", ONSET_TIMEOUT_SECS)
+                log.info("[vad] onset timeout (%.1fs)", onset_timeout)
                 break
 
     if utterance_range is None:
@@ -2286,10 +2710,18 @@ def wait_with_barge_in(
             if kws is not None and kstream is not None:
                 kws.reset_stream(kstream)
             continue
+        barge_cfg = get_live_audio_settings()["params"]["barge_in"]
+        if not barge_cfg["enabled"]:
+            loud_streak = 0
+            if kws is not None and kstream is not None:
+                kws.reset_stream(kstream)
+            continue
+        barge_rms = float(barge_cfg["barge_in_rms"])
+        barge_chunks = max(1, int(barge_cfg["barge_in_chunks"]))
         rms = float(np.sqrt(np.mean(arr * arr)))
-        if rms >= BARGE_IN_RMS:
+        if rms >= barge_rms:
             loud_streak += 1
-            if loud_streak >= BARGE_IN_CHUNKS:
+            if loud_streak >= barge_chunks:
                 log.info("[barge-in] user speech detected (rms=%.4f) -> stopping TTS", rms)
                 if cancel is not None:
                     cancel.cancel()
@@ -2320,19 +2752,31 @@ def run_turn(
     speaker: StreamingSpeaker,
     events: DaemonEventPoster,
     source: str,
+    *,
+    onset_timeout_secs: float | None = None,
+    is_follow_up: bool = False,
 ) -> str:
-    """Run one voice turn. Returns 'ok', 'barge_in', or 'mic_dead'."""
+    """Run one voice turn. Returns 'ok', 'barge_in', 'silence', or 'mic_dead'."""
     t_wake = time.monotonic()
     log.info("[wake] ===== turn start (source=%s) =====", source)
-    events.post("wake", source=source, keyword=source.split(":", 1)[1] if ":" in source else source)
+    if not is_follow_up:
+        events.post("wake", source=source, keyword=source.split(":", 1)[1] if ":" in source else source)
 
-    is_wake_src = source.startswith(("kws:", "hybrid:", "dualmic:"))
+    is_wake_src = (not is_follow_up) and source.startswith(("kws:", "hybrid:", "dualmic:"))
     if is_wake_src:
         speaker.play_ack_async()
 
-    audio, t_vad_end = capture_command(mic, events, ack_ev=speaker.ack_ev if is_wake_src else None)
+    audio, t_vad_end = capture_command(
+        mic,
+        events,
+        ack_ev=speaker.ack_ev if is_wake_src else None,
+        onset_timeout_secs=onset_timeout_secs,
+    )
     if audio is None or t_vad_end is None:
         return "mic_dead"
+    if is_follow_up and audio.size == 0:
+        log.info("[follow-up] window timed out quietly")
+        return "silence"
     events.post("speech_end", source="vad")
 
     t_asr_start = time.monotonic()
@@ -2353,6 +2797,9 @@ def run_turn(
 
     clause_q: queue.Queue[str | None] = queue.Queue()
     if not text or PUNCT_ONLY.match(text):
+        if is_follow_up:
+            log.info("[follow-up] empty transcript -> returning to idle")
+            return "silence"
         play_th = speaker.start_stream(clause_q)
         clause_q.put("没听清，请再说一次。")
         clause_q.put(None)
@@ -2426,13 +2873,27 @@ def main() -> int:
 
     events = DaemonEventPoster(API_BASE)
     external_listen_ev = threading.Event()
-    ws_watcher = ExternalStateWsWatcher(DAEMON_WS_URL, external_listen_ev.set)
+    wake_watcher_ref: list[DualMicWakeWatcher | None] = [None]
+
+    def _on_audio_settings(cfg: dict[str, Any]) -> None:
+        watcher = wake_watcher_ref[0]
+        if watcher is not None:
+            wake_p = cfg["params"]["wake"]
+            watcher.update_thresholds(float(wake_p["wake_threshold"]), float(wake_p["min_rms"]))
+
+    ws_watcher = ExternalStateWsWatcher(
+        DAEMON_WS_URL,
+        external_listen_ev.set,
+        on_audio_settings=_on_audio_settings,
+    )
     ws_watcher.start()
 
+    initial_wake = get_live_audio_settings()["params"]["wake"]
     kws = build_kws() if WAKE_ENGINE in ("sherpa", "hybrid") else None
+    active_loose_params = (float(initial_wake["loose_score"]), float(initial_wake["loose_threshold"]))
     kws_loose = (
-        build_kws_loose()
-        if WAKE_ENGINE == "hybrid" and DUALMIC_BIAS_PROB > 0.0
+        build_kws_loose(loose_score=active_loose_params[0], loose_threshold=active_loose_params[1])
+        if WAKE_ENGINE == "hybrid" and float(initial_wake["bias_prob"]) > 0.0
         else None
     )
     asr = build_asr()
@@ -2459,9 +2920,13 @@ def main() -> int:
 
     wake_watcher: DualMicWakeWatcher | None = None
     if WAKE_ENGINE in ("dualmic", "hybrid"):
+        live_wake = get_live_audio_settings()["params"]["wake"]
         wake_watcher = DualMicWakeWatcher(
-            suppress_check=lambda: speaker.speaking_ev.is_set() or speaker.ack_ev.is_set()
+            suppress_check=lambda: speaker.speaking_ev.is_set() or speaker.ack_ev.is_set(),
+            threshold=float(live_wake["wake_threshold"]),
+            min_rms=float(live_wake["min_rms"]),
         )
+        wake_watcher_ref[0] = wake_watcher
         wake_watcher.start()
 
     stereo_ring = (
@@ -2540,10 +3005,26 @@ def main() -> int:
                                 and not speaker.ack_ev.is_set()
                             ):
                                 if WAKE_ENGINE == "hybrid" and kws is not None and stereo_ring is not None:
+                                    wake_p = get_live_audio_settings()["params"]["wake"]
+                                    want_loose = (float(wake_p["loose_score"]), float(wake_p["loose_threshold"]))
+                                    if float(wake_p["bias_prob"]) > 0.0 and (
+                                        kws_loose is None
+                                        or abs(want_loose[0] - active_loose_params[0]) > 1e-3
+                                        or abs(want_loose[1] - active_loose_params[1]) > 1e-4
+                                    ):
+                                        try:
+                                            kws_loose = build_kws_loose(
+                                                loose_score=want_loose[0],
+                                                loose_threshold=want_loose[1],
+                                            )
+                                            active_loose_params = want_loose
+                                        except Exception as exc:
+                                            log.warning("[wake] failed to rebuild loose KWS tier: %s", exc)
+                                            active_loose_params = want_loose
                                     prob = parse_dualmic_prob(evt)
                                     tier = select_hybrid_tier(
                                         prob,
-                                        bias_prob=DUALMIC_BIAS_PROB,
+                                        bias_prob=float(wake_p["bias_prob"]),
                                         auto_trigger_prob=DUALMIC_AUTO_TRIGGER_PROB,
                                         has_loose=kws_loose is not None,
                                     )
@@ -2619,11 +3100,38 @@ def main() -> int:
                             wake_watcher.set_suppressed(True)
                             wake_watcher.drain()
                         try:
+                            is_follow_up = False
+                            follow_up_timeout: float | None = None
                             while not stop_requested:
-                                res = run_turn(mic, kws, kstream, asr, speaker, events, src)
+                                res = run_turn(
+                                    mic,
+                                    kws,
+                                    kstream,
+                                    asr,
+                                    speaker,
+                                    events,
+                                    src,
+                                    onset_timeout_secs=follow_up_timeout,
+                                    is_follow_up=is_follow_up,
+                                )
                                 if res == "barge_in":
                                     src = "barge_in"
+                                    is_follow_up = False
+                                    follow_up_timeout = None
                                     continue
+                                if res == "ok":
+                                    follow_up_secs = int(
+                                        get_live_audio_settings()["params"]["follow_up_window_secs"]
+                                    )
+                                    if follow_up_secs > 0 and not stop_requested:
+                                        log.info(
+                                            "[follow-up] listening for %ds without wake word",
+                                            follow_up_secs,
+                                        )
+                                        src = "follow_up"
+                                        is_follow_up = True
+                                        follow_up_timeout = float(follow_up_secs)
+                                        continue
                                 break
                         finally:
                             external_listen_ev.clear()

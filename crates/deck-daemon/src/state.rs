@@ -6,10 +6,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deck_audio_in::{ChimeKind, ChimePlayer};
 use deck_core::{
-    extract_emotion_tag, is_safe_avatar_id, vad_params_from_sensitivity, Alarm, AppConfig,
-    AssistantState, ConversationTurn, DeviceState, HarnessKind, SmartDomain, SmartEntity, Timer,
-    TimerStatus, TrainingConfig, TrainingStatus, TtsConfig, UiSnapshot, VadSensitivityParams,
-    API_VERSION,
+    extract_emotion_tag, is_safe_avatar_id, resolve_audio_params, Alarm, AppConfig,
+    AssistantState, AudioSettings, AudioSettingsPatch, ConversationTurn, DeviceState, HarnessKind,
+    ResolvedAudioParams, SmartDomain, SmartEntity, Timer, TimerStatus, TrainingConfig,
+    TrainingStatus, TtsConfig, UiSnapshot, VadSensitivityParams, API_VERSION,
 };
 use deck_harness::AgentHarness;
 use deck_session::detect_current_session;
@@ -60,6 +60,10 @@ pub enum WsMessage {
         sensitivity_pct: u8,
         params: VadSensitivityParams,
     },
+    AudioSettings {
+        settings: AudioSettings,
+        params: ResolvedAudioParams,
+    },
 }
 
 pub struct HubState {
@@ -82,6 +86,8 @@ pub struct HubState {
     pub suggested_theme: Option<String>,
     pub vad_sensitivity_pct: u8,
     pub vad_params: VadSensitivityParams,
+    pub audio_settings: AudioSettings,
+    pub audio_params: ResolvedAudioParams,
     pub next_timer_id: u64,
     pub next_turn_id: u64,
 }
@@ -96,6 +102,45 @@ pub fn ui_state_path() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .map(|home| home.join(".local/share/deck-assistant/ui_state.json"))
+}
+
+pub fn audio_settings_path(_cfg: &AppConfig) -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".local/share/deck-assistant/audio_settings.json")
+}
+
+pub fn load_audio_settings(path: &Path, fallback_vad_pct: u8) -> AudioSettings {
+    let mut settings = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<AudioSettings>(&raw).ok())
+        .unwrap_or_else(|| AudioSettings {
+            vad_sensitivity_pct: fallback_vad_pct,
+            ..AudioSettings::default()
+        });
+    settings.clamp_in_place();
+    settings
+}
+
+pub fn save_audio_settings(path: &Path, settings: &AudioSettings) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut clamped = settings.clone();
+    clamped.clamp_in_place();
+    let payload = serde_json::to_string_pretty(&clamped)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!("audio_settings.{}.{nanos}.tmp", std::process::id()));
+    std::fs::write(&tmp_path, payload)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn load_persisted_active_avatar(path: &Path) -> Option<String> {
@@ -170,6 +215,7 @@ pub struct AppState {
     pub ui_dir: Option<String>,
     pub avatars_dir: Option<String>,
     pub ui_state_path: Option<PathBuf>,
+    pub audio_settings_path: PathBuf,
     pub training_cfg: TrainingConfig,
     pub training_child: Mutex<Option<Child>>,
     pub tts_cfg: TtsConfig,
@@ -209,7 +255,21 @@ impl AppState {
             .map(|id| validate_active_avatar(id, avatars_dir.as_deref()))
             .unwrap_or_else(|| "orb".into());
 
-        let vad_params = vad_params_from_sensitivity(cfg.wake.vad_sensitivity_pct);
+        #[cfg(test)]
+        let audio_settings_path = {
+            static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            std::env::temp_dir().join(format!(
+                "deck-assistant-test-audio-settings-{}-{seq}.json",
+                std::process::id()
+            ))
+        };
+        #[cfg(not(test))]
+        let audio_settings_path = audio_settings_path(cfg);
+
+        let audio_settings = load_audio_settings(&audio_settings_path, cfg.wake.vad_sensitivity_pct);
+        let audio_params = resolve_audio_params(&audio_settings);
+        let vad_params = audio_params.vad;
         let hub = HubState {
             assistant_state: AssistantState::Idle,
             audio_rms_db: -60.0,
@@ -236,6 +296,8 @@ impl AppState {
             suggested_theme: None,
             vad_sensitivity_pct: vad_params.sensitivity_pct,
             vad_params,
+            audio_settings,
+            audio_params,
             next_timer_id: 1,
             next_turn_id: 2,
         };
@@ -266,6 +328,7 @@ impl AppState {
             ui_dir,
             avatars_dir,
             ui_state_path: state_path,
+            audio_settings_path,
             training_cfg: cfg.training.clone(),
             training_child: Mutex::new(None),
             tts_cfg: cfg.tts.clone(),
@@ -466,19 +529,52 @@ impl AppState {
         (hub.vad_sensitivity_pct, hub.vad_params)
     }
 
-    pub async fn set_vad_sensitivity(&self, pct: u8) -> (u8, VadSensitivityParams) {
-        let params = vad_params_from_sensitivity(pct);
-        let clamped = params.sensitivity_pct;
-        {
+    pub async fn get_audio_settings(&self) -> (AudioSettings, ResolvedAudioParams) {
+        let hub = self.hub.read().await;
+        (hub.audio_settings.clone(), hub.audio_params.clone())
+    }
+
+    pub async fn update_audio_settings(
+        &self,
+        patch: AudioSettingsPatch,
+    ) -> (AudioSettings, ResolvedAudioParams) {
+        let (settings, params) = {
             let mut hub = self.hub.write().await;
-            hub.vad_sensitivity_pct = clamped;
-            hub.vad_params = params;
+            let mut next = hub.audio_settings.clone();
+            next.apply_patch(patch);
+            let params = resolve_audio_params(&next);
+            hub.vad_sensitivity_pct = params.vad.sensitivity_pct;
+            hub.vad_params = params.vad;
+            hub.audio_settings = next.clone();
+            hub.audio_params = params.clone();
+            (next, params)
+        };
+        if let Err(err) = save_audio_settings(&self.audio_settings_path, &settings) {
+            tracing::warn!(
+                path = %self.audio_settings_path.display(),
+                error = %err,
+                "failed to persist audio settings"
+            );
         }
         let _ = self.ws_tx.send(WsMessage::VadConfig {
-            sensitivity_pct: clamped,
-            params,
+            sensitivity_pct: params.vad.sensitivity_pct,
+            params: params.vad,
         });
-        (clamped, params)
+        let _ = self.ws_tx.send(WsMessage::AudioSettings {
+            settings: settings.clone(),
+            params: params.clone(),
+        });
+        (settings, params)
+    }
+
+    pub async fn set_vad_sensitivity(&self, pct: u8) -> (u8, VadSensitivityParams) {
+        let (_settings, params) = self
+            .update_audio_settings(AudioSettingsPatch {
+                vad_sensitivity_pct: Some(pct),
+                ..AudioSettingsPatch::default()
+            })
+            .await;
+        (params.vad.sensitivity_pct, params.vad)
     }
 
     pub async fn push_turn(&self, role: &str, text: String, source: &str) -> u64 {
@@ -1027,5 +1123,11 @@ mod tests {
         assert!(load_persisted_active_avatar(&state_path).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_settings_path_uses_deck_assistant_data_dir() {
+        let path = audio_settings_path(&AppConfig::default());
+        assert!(path.ends_with("deck-assistant/audio_settings.json"));
     }
 }
