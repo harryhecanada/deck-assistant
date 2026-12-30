@@ -724,6 +724,10 @@ impl StreamingTagFilter {
                     self.buf.drain(..lt_idx);
                 }
                 if let Some(gt_idx) = self.buf.find('>') {
+                    if let Some(rel_lt) = self.buf[1..gt_idx].find('<') {
+                        self.buf.drain(..=rel_lt);
+                        continue;
+                    }
                     let tag = self.buf[1..gt_idx].trim().to_ascii_lowercase();
                     self.buf.drain(..=gt_idx);
                     if tag == "/think" || tag == "/thinking" {
@@ -895,8 +899,10 @@ async fn post_voice_prompt(
                         };
                         match ev {
                             HarnessEvent::Delta(chunk) => {
-                                got_first_delta = true;
                                 if let Some(clean_delta) = filter.push(&chunk) {
+                                    if !clean_delta.is_empty() {
+                                        got_first_delta = true;
+                                    }
                                     reply.push_str(&clean_delta);
                                     let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
                                         turn_id,
@@ -4210,6 +4216,55 @@ mod tests {
         let mut f9 = StreamingTagFilter::default();
         assert_eq!(f9.push("Hello [excited] world!"), Some("Hello world!".into()));
         assert_eq!(f9.emotion(), Some("excited"));
+
+        // Nested '<' inside <think> resyncs to the closing tag
+        let mut f10 = StreamingTagFilter::default();
+        assert_eq!(f10.push("<think>a < 5</think>outer"), Some("outer".into()));
+        assert_eq!(f10.finish(), None);
+
+        let mut f11 = StreamingTagFilter::default();
+        let mut out11 = String::new();
+        for chunk in ["<think>a ", "<", " 5</th", "ink>outer"] {
+            if let Some(s) = f11.push(chunk) {
+                out11.push_str(&s);
+            }
+        }
+        if let Some(tail) = f11.finish() {
+            out11.push_str(&tail);
+        }
+        assert_eq!(out11, "outer");
+
+        let mut f12 = StreamingTagFilter::default();
+        assert_eq!(f12.push("<think>a << 5</think>outer"), Some("outer".into()));
+        assert_eq!(f12.finish(), None);
+
+        let mut f13 = StreamingTagFilter::default();
+        assert_eq!(
+            f13.push("<think>a < /think></think>final"),
+            Some("final".into())
+        );
+        assert_eq!(f13.finish(), None);
+
+        // Case-insensitive multiline <THINK>...</THINK>
+        let mut f14 = StreamingTagFilter::default();
+        assert_eq!(
+            f14.push("<THINK>\nline1\nline2\n</THINK>done"),
+            Some("done".into())
+        );
+        assert_eq!(f14.finish(), None);
+
+        // reset_segment() clears partial buffered tag
+        let mut f15 = StreamingTagFilter::default();
+        assert_eq!(f15.push("[thin"), None);
+        f15.reset_segment();
+        assert_eq!(f15.push("hello"), Some("hello".into()));
+        assert_eq!(f15.finish(), None);
+
+        // [thinking] with no following text yields None at finish()
+        let mut f16 = StreamingTagFilter::default();
+        assert_eq!(f16.push("[thinking]"), None);
+        assert_eq!(f16.finish(), None);
+        assert_eq!(f16.emotion(), Some("thinking"));
     }
 
     #[test]
