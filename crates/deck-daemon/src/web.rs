@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::hardware;
+use crate::plans::{CreatePlanBody, PlanDecisionBody, RevisePlanBody};
 use crate::smarthome;
 use crate::state::{
     save_persisted_active_avatar, unix_now, unix_now_f64, AppState, PendingApproval, WsMessage,
@@ -110,6 +111,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/voice/turn", post(post_voice_turn))
         .route("/api/approvals", get(get_approvals))
         .route("/api/approvals/respond", post(post_approval_respond))
+        .route("/api/plans", get(get_plans).post(post_create_plan))
+        .route("/api/plans/:id", get(get_plan).post(post_revise_plan))
+        .route("/api/plans/:id/decision", post(post_plan_decision))
         .route("/api/voice/floor", get(get_voice_floor))
         .route("/api/voice/control", post(post_voice_control))
         .route("/api/voice/hs/status", get(get_voice_hs_status))
@@ -285,6 +289,86 @@ async fn post_approval_respond(
             Json(json!({ "error": err.to_string() })),
         )
             .into_response(),
+    }
+}
+
+async fn get_plans(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let (active_plan, plans) = state.plans.list().await;
+    Json(json!({
+        "active_plan": active_plan,
+        "plans": plans,
+    }))
+}
+
+async fn post_create_plan(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<CreatePlanBody>,
+) -> Response {
+    match state.plans.create(body).await {
+        Ok(plan) => {
+            let _ = state.ws_tx.send(WsMessage::PlanUpdated { plan: plan.clone() });
+            (
+                StatusCode::CREATED,
+                Json(json!({ "ok": true, "plan": plan })),
+            )
+                .into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn get_plan(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.plans.get(&id).await {
+        Some(plan) => (StatusCode::OK, Json(plan)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("plan not found: {id}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_revise_plan(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<RevisePlanBody>,
+) -> Response {
+    match state.plans.revise(&id, body).await {
+        Ok(Some(plan)) => {
+            let _ = state.ws_tx.send(WsMessage::PlanUpdated { plan: plan.clone() });
+            (StatusCode::OK, Json(json!({ "ok": true, "plan": plan }))).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("plan not found: {id}") })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
+    }
+}
+
+async fn post_plan_decision(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(body): Json<PlanDecisionBody>,
+) -> Response {
+    let action = body.action.trim().to_ascii_lowercase();
+    match state.plans.decide(&id, body).await {
+        Ok(Some(plan)) => {
+            let _ = state.ws_tx.send(WsMessage::PlanUpdated { plan: plan.clone() });
+            if action == "dismiss" {
+                let _ = state.ws_tx.send(WsMessage::PlanCleared {
+                    plan_id: plan.id.clone(),
+                });
+            }
+            (StatusCode::OK, Json(json!({ "ok": true, "plan": plan }))).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("plan not found: {id}") })),
+        )
+            .into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(json!({ "error": err }))).into_response(),
     }
 }
 
@@ -6109,6 +6193,281 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].request_id, "req-err");
         drop(pending);
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn plans_full_review_loop_and_ws_events() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let mut state = AppState::new(&cfg, Box::new(ChunkedMockHarness), false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(Arc::clone(&state));
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        // 1. POST /api/plans -> 201 + WS PlanUpdated
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/plans")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Refactor audio pipeline",
+                            "summary": "Split capture and VAD into clean stages.",
+                            "body_markdown": "## Steps\n1. Extract capture",
+                            "steps": [{ "title": "Extract capture", "detail": "Move ring buffer" }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let create_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(create_json["ok"], true);
+        let plan_id = create_json["plan"]["id"].as_str().unwrap().to_string();
+        assert_eq!(create_json["plan"]["version"], 1);
+        assert_eq!(create_json["plan"]["status"], "awaiting_review");
+        assert!(matches!(
+            ws_rx.try_recv().unwrap(),
+            WsMessage::PlanUpdated { ref plan } if plan.id == plan_id && plan.version == 1
+        ));
+
+        // 2. GET /api/plans
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/plans")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_json["active_plan"]["id"], plan_id);
+        assert_eq!(list_json["plans"].as_array().unwrap().len(), 1);
+
+        // 3. POST /api/plans/:id/decision (edit)
+        let edit_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/plans/{plan_id}/decision"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "action": "edit", "note": "Keep backwards compatibility" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edit_resp.status(), StatusCode::OK);
+        let edit_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(edit_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(edit_json["plan"]["status"], "edit_requested");
+        assert_eq!(
+            edit_json["plan"]["feedback_history"][0]["note"],
+            "Keep backwards compatibility"
+        );
+        assert!(matches!(
+            ws_rx.try_recv().unwrap(),
+            WsMessage::PlanUpdated { ref plan } if plan.id == plan_id
+        ));
+
+        // 4. POST /api/plans/:id (revise) -> version 2, awaiting_review
+        let revise_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/plans/{plan_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "body_markdown": "## Steps\n1. Extract capture (compat)" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revise_resp.status(), StatusCode::OK);
+        let revise_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(revise_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(revise_json["plan"]["version"], 2);
+        assert_eq!(revise_json["plan"]["status"], "awaiting_review");
+        assert!(matches!(
+            ws_rx.try_recv().unwrap(),
+            WsMessage::PlanUpdated { ref plan } if plan.id == plan_id && plan.version == 2
+        ));
+
+        // 5. POST /api/plans/:id/decision (approve)
+        let approve_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/plans/{plan_id}/decision"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "action": "approve" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve_resp.status(), StatusCode::OK);
+        let approve_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(approve_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(approve_json["plan"]["status"], "approved");
+        assert!(matches!(
+            ws_rx.try_recv().unwrap(),
+            WsMessage::PlanUpdated { ref plan } if plan.id == plan_id
+        ));
+
+        // 6. POST /api/plans/:id/decision (dismiss) -> active_plan null + WS PlanCleared
+        let dismiss_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/plans/{plan_id}/decision"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "action": "dismiss" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dismiss_resp.status(), StatusCode::OK);
+        let dismiss_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(dismiss_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dismiss_json["plan"]["status"], "dismissed");
+        assert!(matches!(
+            ws_rx.try_recv().unwrap(),
+            WsMessage::PlanUpdated { ref plan } if plan.id == plan_id
+        ));
+        assert!(matches!(
+            ws_rx.try_recv().unwrap(),
+            WsMessage::PlanCleared { plan_id: ref cleared } if cleared == &plan_id
+        ));
+
+        let final_list_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/plans")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let final_list_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(final_list_resp.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(final_list_json["active_plan"].is_null());
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn plans_error_cases_return_400_and_404() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let mut state = AppState::new(&cfg, Box::new(ChunkedMockHarness), false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(Arc::clone(&state));
+
+        // 400 invalid action
+        let bad_action = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/plans/plan-1/decision")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "action": "ship_it" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_action.status(), StatusCode::BAD_REQUEST);
+
+        // 404 unknown plan GET / revise / decision
+        let missing_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/plans/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_get.status(), StatusCode::NOT_FOUND);
+
+        let missing_revise = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/plans/does-not-exist")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "summary": "nope" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_revise.status(), StatusCode::NOT_FOUND);
+
+        let missing_decide = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/plans/does-not-exist/decision")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "action": "approve" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_decide.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
