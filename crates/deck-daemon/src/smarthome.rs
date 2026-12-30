@@ -47,7 +47,9 @@ async fn call_home_assistant(
         Value::Object(map) => map,
         _ => Map::new(),
     };
-    if !entity_id.is_empty() && entity_id != "all" {
+    if entity_id == "light.all" || entity_id == "all" {
+        payload.insert("entity_id".into(), Value::String("all".into()));
+    } else if !entity_id.is_empty() {
         payload.insert("entity_id".into(), Value::String(entity_id.to_string()));
     }
 

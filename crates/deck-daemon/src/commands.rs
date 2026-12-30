@@ -553,7 +553,9 @@ fn parse_zh_light_switch_clause(
 
     let c_lower = c.to_ascii_lowercase();
     let mentions_light = c.contains('灯');
-    let wants_all = c.contains("所有灯") || c.contains("全部灯") || c.contains("全开") || c.contains("全关");
+    let wants_all = (c.contains("所有") || c.contains("全部")) && mentions_light
+        || c.contains("全开")
+        || c.contains("全关");
 
     if wants_all && mentions_light {
         return Some(LightSwitchAction {
@@ -599,7 +601,32 @@ async fn try_handle_zh_lights_switches(state: &Arc<AppState>, text: &str) -> Opt
     let actions: Vec<LightSwitchAction> = if clauses.len() > 1 {
         let mut parsed = Vec::with_capacity(clauses.len());
         for cl in clauses {
+            let trimmed = cl.trim().trim_matches(|ch: char| {
+                matches!(ch, '。' | '！' | '？' | '!' | '?' | '.' | ' ')
+            });
+            if matches!(
+                trimmed,
+                "" | "对"
+                    | "嗯"
+                    | "哦"
+                    | "哎"
+                    | "好"
+                    | "好的"
+                    | "行"
+                    | "可以"
+                    | "那"
+                    | "那你"
+                    | "请"
+                    | "请你"
+                    | "帮我"
+                    | "麻烦"
+            ) {
+                continue;
+            }
             parsed.push(parse_zh_light_switch_clause(cl, &entities)?);
+        }
+        if parsed.is_empty() {
+            return None;
         }
         parsed
     } else {
@@ -971,5 +998,16 @@ mod tests {
             format_zh_weather_reply(&float_hum),
             "现在外面阴，气温2度，湿度百分之58.3。"
         );
+    }
+
+    #[tokio::test]
+    async fn zh_lights_off_handles_filler_prefix_and_all_lights() {
+        let cfg = deck_core::AppConfig::default();
+        let harness = deck_harness::build_harness(&cfg.harness).unwrap();
+        let state = AppState::new(&cfg, harness, false);
+        let reply = try_handle_local_command(&state, "对，把所有的关灯全部关掉。")
+            .await
+            .expect("should match filler + all lights off");
+        assert_eq!(reply, "已关闭所有灯。");
     }
 }
