@@ -773,6 +773,7 @@ async fn post_voice_feedback_settings(
 async fn emit_voice_feedback(
     state: &Arc<AppState>,
     sse_tx: Option<&mpsc::Sender<Result<Event, Infallible>>>,
+    gen: u64,
     turn_id: u64,
     stage: &str,
     elapsed_ms: u64,
@@ -780,7 +781,7 @@ async fn emit_voice_feedback(
     text: Option<String>,
     cue: Option<String>,
     next_delay_ms: Option<u64>,
-) {
+) -> bool {
     let ev = crate::voice_feedback::VoiceFeedbackEvent {
         turn_id,
         stage: stage.to_string(),
@@ -791,7 +792,9 @@ async fn emit_voice_feedback(
         next_delay_ms,
         ts: unix_now_f64(),
     };
-    state.voice_feedback.record_event(ev).await;
+    if !state.voice_feedback.record_event_if_current(gen, ev).await {
+        return false;
+    }
     let _ = state.ws_tx.send(WsMessage::VoiceFeedback {
         turn_id,
         stage: stage.to_string(),
@@ -817,8 +820,9 @@ async fn emit_voice_feedback(
         if let Some(d) = next_delay_ms {
             payload["next_delay_ms"] = json!(d);
         }
-        let _ = tx.send(Ok(sse_json("feedback", payload))).await;
+        let _ = tx.try_send(Ok(sse_json("feedback", payload)));
     }
+    true
 }
 
 async fn post_voice_control(
@@ -1069,16 +1073,18 @@ async fn post_voice_event(
 
     match event.as_str() {
         "wake" | "listening" => {
+            let fb_gen = state.voice_feedback.begin_generation();
             let cue = state
                 .voice_feedback
                 .config()
                 .await
                 .cue_sound_enabled
                 .then(|| "listening".to_string());
-            emit_voice_feedback(&state, None, 0, "listening", 0, 0, None, cue, None).await;
+            emit_voice_feedback(&state, None, fb_gen, 0, "listening", 0, 0, None, cue, None).await;
         }
         "done" | "error" | "cancel" | "barge_in" => {
-            emit_voice_feedback(&state, None, 0, "cleared", 0, 0, None, None, None).await;
+            let fb_gen = state.voice_feedback.begin_generation();
+            emit_voice_feedback(&state, None, fb_gen, 0, "cleared", 0, 0, None, None, None).await;
         }
         _ => {}
     }
@@ -1149,18 +1155,32 @@ impl StreamingClauseSplitter {
     }
 }
 
+struct CancelOnDrop(tokio::sync::watch::Sender<bool>);
+
+impl CancelOnDrop {
+    fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
+}
+
 struct VoiceTurnGuard {
     state: Arc<AppState>,
     ducked_by_turn: bool,
     completed: bool,
     abort_handle: Option<tokio::task::AbortHandle>,
-    feedback_cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
+    feedback_cancel: Option<CancelOnDrop>,
 }
 
 impl Drop for VoiceTurnGuard {
     fn drop(&mut self) {
-        if let Some(cancel_tx) = self.feedback_cancel_tx.take() {
-            let _ = cancel_tx.send_replace(true);
+        if let Some(cancel) = self.feedback_cancel.take() {
+            cancel.cancel();
         }
         if self.completed {
             return;
@@ -1262,8 +1282,10 @@ async fn post_voice_turn(
     let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task_done_flag = Arc::clone(&done_flag);
     let (feedback_cancel_tx, mut feedback_cancel_rx) = tokio::sync::watch::channel(false);
-    let guard_feedback_cancel_tx = feedback_cancel_tx.clone();
+    let guard_feedback_cancel = CancelOnDrop(feedback_cancel_tx.clone());
+    let task_feedback_cancel = CancelOnDrop(feedback_cancel_tx);
     let turn_started = std::time::Instant::now();
+    let fb_gen = state.voice_feedback.begin_generation();
     let fb_cfg = state.voice_feedback.config().await;
 
     if fb_cfg.enabled {
@@ -1273,6 +1295,7 @@ async fn post_voice_turn(
         emit_voice_feedback(
             &state,
             Some(&tx),
+            fb_gen,
             turn_id,
             "thinking",
             0,
@@ -1301,19 +1324,31 @@ async fn post_voice_turn(
                         }
                         let attempt = idx + 1;
                         let elapsed_ms = turn_started.elapsed().as_millis() as u64;
-                        let phrase = fb_state
-                            .voice_feedback
-                            .generate_phrase(&fb_user_text, "waiting", attempt, elapsed_ms)
-                            .await;
+                        let phrase = tokio::select! {
+                            biased;
+                            _ = async {
+                                loop {
+                                    if feedback_cancel_rx.changed().await.is_err()
+                                        || *feedback_cancel_rx.borrow()
+                                    {
+                                        break;
+                                    }
+                                }
+                            } => break,
+                            phrase = fb_state
+                                .voice_feedback
+                                .generate_phrase(&fb_user_text, "waiting", attempt, elapsed_ms) => phrase,
+                        };
                         if *feedback_cancel_rx.borrow() {
                             break;
                         }
                         let next_delay_ms = (attempt < fb_cfg.max_reminders)
                             .then(|| fb_cfg.delay_for_attempt(attempt).as_millis() as u64);
                         let cue = fb_cfg.cue_sound_enabled.then(|| "waiting".to_string());
-                        emit_voice_feedback(
+                        if !emit_voice_feedback(
                             &fb_state,
                             Some(&fb_tx),
+                            fb_gen,
                             turn_id,
                             "waiting",
                             elapsed_ms,
@@ -1322,7 +1357,10 @@ async fn post_voice_turn(
                             cue,
                             next_delay_ms,
                         )
-                        .await;
+                        .await
+                        {
+                            return;
+                        }
                     }
                 }
             }
@@ -1337,6 +1375,7 @@ async fn post_voice_turn(
             emit_voice_feedback(
                 &fb_state,
                 None,
+                fb_gen,
                 turn_id,
                 "cleared",
                 elapsed_ms,
@@ -1350,11 +1389,12 @@ async fn post_voice_turn(
     }
 
     let handle = tokio::spawn(async move {
+        let feedback_cancel = task_feedback_cancel;
         let mut feedback_cancelled = false;
         let mut cancel_feedback = || {
             if !feedback_cancelled {
                 feedback_cancelled = true;
-                let _ = feedback_cancel_tx.send_replace(true);
+                feedback_cancel.cancel();
             }
         };
 
@@ -1562,7 +1602,7 @@ async fn post_voice_turn(
         ducked_by_turn,
         completed: false,
         abort_handle: Some(handle.abort_handle()),
-        feedback_cancel_tx: Some(guard_feedback_cancel_tx),
+        feedback_cancel: Some(guard_feedback_cancel),
     };
 
     struct CompletionAwareStream {
@@ -5413,6 +5453,115 @@ mod tests {
             "expected post_voice_turn to trigger last_retain_hygiene"
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    struct DelayedDeltaHarness {
+        first_delay: Duration,
+        tail_delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl deck_harness::AgentHarness for DelayedDeltaHarness {
+        async fn send_turn(
+            &self,
+            _prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, deck_harness::HarnessError> {
+            let (tx, rx) = mpsc::channel(8);
+            let first_delay = self.first_delay;
+            let tail_delay = self.tail_delay;
+            tokio::spawn(async move {
+                tokio::time::sleep(first_delay).await;
+                let _ = tx.send(HarnessEvent::Delta("Ready now.".into())).await;
+                tokio::time::sleep(tail_delay).await;
+                let _ = tx.send(HarnessEvent::Done).await;
+            });
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_turn_emits_waiting_and_cancels_on_first_delta() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = Box::new(DelayedDeltaHarness {
+            first_delay: Duration::from_millis(650),
+            tail_delay: Duration::from_millis(650),
+        });
+        let mut state = AppState::new(&cfg, harness, false);
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.ui_state_path = None;
+        state_mut.voice_feedback = Arc::new(crate::voice_feedback::VoiceFeedbackRuntime::new(
+            crate::voice_feedback::VoiceFeedbackConfig {
+                enabled: true,
+                initial_delay_ms: 500,
+                backoff_multiplier: 1.0,
+                max_delay_ms: 500,
+                max_reminders: 3,
+                cue_sound_enabled: true,
+                use_local_llm: false,
+                ..crate::voice_feedback::VoiceFeedbackConfig::default()
+            },
+        ));
+        let app = build_router(Arc::clone(&state));
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "text": "check the slow task",
+                            "source": "voice"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8(body_bytes.to_vec()).unwrap();
+
+        let sse_waiting_count = sse_text.matches("\"stage\":\"waiting\"").count();
+        assert_eq!(
+            sse_waiting_count, 1,
+            "expected exactly 1 SSE waiting feedback event before first delta cancelled reminders, got: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("event: feedback") && sse_text.contains("\"stage\":\"thinking\""),
+            "expected SSE feedback thinking event, got: {sse_text}"
+        );
+
+        let mut ws_waiting_count = 0usize;
+        let mut ws_saw_cleared = false;
+        for _ in 0..20 {
+            while let Ok(msg) = ws_rx.try_recv() {
+                if let WsMessage::VoiceFeedback { stage, .. } = msg {
+                    if stage == "waiting" {
+                        ws_waiting_count += 1;
+                    } else if stage == "cleared" {
+                        ws_saw_cleared = true;
+                    }
+                }
+            }
+            if ws_waiting_count >= 1 && ws_saw_cleared {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            ws_waiting_count, 1,
+            "expected exactly 1 WS VoiceFeedback waiting event"
+        );
+        assert!(ws_saw_cleared, "expected WS VoiceFeedback cleared event");
 
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }

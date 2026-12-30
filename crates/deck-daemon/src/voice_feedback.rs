@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -328,7 +329,9 @@ pub struct VoiceFeedbackSettingsResponse {
 
 pub struct VoiceFeedbackRuntime {
     config: RwLock<VoiceFeedbackConfig>,
-    last_event: RwLock<Option<VoiceFeedbackEvent>>,
+    next_gen: AtomicU64,
+    active_generation: AtomicU64,
+    last_event: RwLock<(u64, Option<VoiceFeedbackEvent>)>,
     http: reqwest::Client,
 }
 
@@ -340,7 +343,9 @@ impl VoiceFeedbackRuntime {
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             config: RwLock::new(config.normalized()),
-            last_event: RwLock::new(None),
+            next_gen: AtomicU64::new(0),
+            active_generation: AtomicU64::new(0),
+            last_event: RwLock::new((0, None)),
             http,
         }
     }
@@ -349,13 +354,23 @@ impl VoiceFeedbackRuntime {
         Self::new(VoiceFeedbackConfig::from_env())
     }
 
+    pub fn next_generation(&self) -> u64 {
+        let seq = self.next_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.active_generation.fetch_max(seq, Ordering::AcqRel);
+        seq
+    }
+
+    pub fn begin_generation(&self) -> u64 {
+        self.next_generation()
+    }
+
     pub async fn config(&self) -> VoiceFeedbackConfig {
         self.config.read().await.clone()
     }
 
     pub async fn settings_response(&self) -> VoiceFeedbackSettingsResponse {
         let cfg = self.config.read().await;
-        let last_event = self.last_event.read().await.clone();
+        let last_event = self.last_event.read().await.1.clone();
         VoiceFeedbackSettingsResponse {
             config: cfg.to_public(),
             last_event,
@@ -404,16 +419,22 @@ impl VoiceFeedbackRuntime {
             *cfg = normalized;
             public
         };
-        let last_event = self.last_event.read().await.clone();
+        let last_event = self.last_event.read().await.1.clone();
         VoiceFeedbackSettingsResponse {
             config: public,
             last_event,
         }
     }
 
-    pub async fn record_event(&self, event: VoiceFeedbackEvent) {
+    pub async fn record_event_if_current(&self, gen: u64, event: VoiceFeedbackEvent) -> bool {
         let mut guard = self.last_event.write().await;
-        *guard = Some(event);
+        let active = self.active_generation.load(Ordering::Acquire);
+        if gen < active || gen < guard.0 {
+            return false;
+        }
+        self.active_generation.fetch_max(gen, Ordering::AcqRel);
+        *guard = (gen, Some(event));
+        true
     }
 
     pub async fn generate_phrase(
@@ -573,16 +594,24 @@ mod tests {
 
     #[tokio::test]
     async fn generate_phrase_uses_local_llm_and_falls_back_on_error() {
-        use axum::http::StatusCode;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use axum::http::{HeaderMap, StatusCode};
+        use std::sync::atomic::AtomicBool;
 
         let fail = Arc::new(AtomicBool::new(false));
         let fail_srv = Arc::clone(&fail);
+        let saw_auth = Arc::new(AtomicBool::new(false));
+        let saw_auth_srv = Arc::clone(&saw_auth);
         let app = Router::new().route(
             "/v1/chat/completions",
-            post(move |Json(body): Json<Value>| {
+            post(move |headers: HeaderMap, Json(body): Json<Value>| {
                 let fail = Arc::clone(&fail_srv);
+                let saw_auth = Arc::clone(&saw_auth_srv);
                 async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok());
+                    assert_eq!(auth, Some("Bearer secret-key"));
+                    saw_auth.store(true, Ordering::Relaxed);
                     if fail.load(Ordering::Relaxed) {
                         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
                     }
@@ -619,6 +648,7 @@ mod tests {
             .generate_phrase("What is the weather tomorrow?", "waiting", 1, 2_500)
             .await;
         assert_eq!(phrase, "Checking the forecast right now");
+        assert!(saw_auth.load(Ordering::Relaxed));
 
         let public = runtime.settings_response().await;
         assert!(public.config.local_llm_api_key_configured);
@@ -634,7 +664,91 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sanitize_phrase_caps_length() {
+    async fn generate_phrase_falls_back_on_timeout() {
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                Json(json!({
+                    "choices": [{
+                        "message": { "content": "Too slow" }
+                    }]
+                }))
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let runtime = VoiceFeedbackRuntime::new(VoiceFeedbackConfig {
+            use_local_llm: true,
+            local_llm_url: Some(format!("http://{addr}")),
+            local_llm_timeout_ms: 300,
+            ..VoiceFeedbackConfig::default()
+        });
+
+        let fallback = runtime
+            .generate_phrase("What is the weather tomorrow?", "waiting", 2, 5_000)
+            .await;
+        assert_eq!(fallback, "Almost there");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn record_event_if_current_rejects_stale_generation() {
+        let runtime = VoiceFeedbackRuntime::new(VoiceFeedbackConfig::default());
+        let g1 = runtime.begin_generation();
+        let g2 = runtime.begin_generation();
+        assert!(g2 > g1);
+
+        let stale = VoiceFeedbackEvent {
+            turn_id: 1,
+            stage: "waiting".into(),
+            elapsed_ms: 100,
+            attempt: 1,
+            text: Some("stale".into()),
+            cue: None,
+            next_delay_ms: None,
+            ts: 1.0,
+        };
+        assert!(!runtime.record_event_if_current(g1, stale).await);
+        assert!(runtime.settings_response().await.last_event.is_none());
+
+        let current = VoiceFeedbackEvent {
+            turn_id: 2,
+            stage: "thinking".into(),
+            elapsed_ms: 0,
+            attempt: 0,
+            text: None,
+            cue: Some("thinking".into()),
+            next_delay_ms: Some(500),
+            ts: 2.0,
+        };
+        assert!(runtime.record_event_if_current(g2, current).await);
+        let saved = runtime.settings_response().await.last_event.unwrap();
+        assert_eq!(saved.turn_id, 2);
+        assert_eq!(saved.stage, "thinking");
+
+        let late_stale = VoiceFeedbackEvent {
+            turn_id: 1,
+            stage: "cleared".into(),
+            elapsed_ms: 200,
+            attempt: 0,
+            text: None,
+            cue: None,
+            next_delay_ms: None,
+            ts: 3.0,
+        };
+        assert!(!runtime.record_event_if_current(g1, late_stale).await);
+        let still = runtime.settings_response().await.last_event.unwrap();
+        assert_eq!(still.turn_id, 2);
+        assert_eq!(still.stage, "thinking");
+    }
+
+    #[test]
+    fn sanitize_phrase_caps_length() {
         let long = "x".repeat(120);
         let out = sanitize_phrase(&format!("  \"{long}\"  ")).unwrap();
         assert_eq!(out.chars().count(), MAX_PHRASE_CHARS);
