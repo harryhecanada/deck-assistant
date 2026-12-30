@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+"""Pure-stdlib stdio MCP server for safe self-improvement of Deck Assistant.
+
+Provides allowlisted repo status/pull, UI build/deploy/self-test/rollback,
+core test/build/deploy, and systemd user service status/restart tools.
+Never executes arbitrary commands, never uses shell=True, never prints secrets.
+"""
+
+from __future__ import annotations
+
+import html.parser
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from typing import Any, Callable, Mapping
+
+PROTOCOL_VERSION = "2024-11-05"
+SERVER_INFO = {"name": "deck-self-improve", "version": "1.0.0"}
+
+DEFAULT_HTTP_TIMEOUT_SECS = 10.0
+DEFAULT_CMD_TIMEOUT_SECS = 60.0
+DEFAULT_BUILD_TIMEOUT_SECS = 900.0
+DEFAULT_HEALTH_RETRIES = 5
+DEFAULT_HEALTH_RETRY_DELAY = 0.2
+MAX_OUTPUT_CHARS = 8000
+
+BACKUP_SUFFIX = ".bak.self_improve"
+ALLOWED_ASSET_EXTENSIONS = (".css", ".js", ".wasm")
+INLINE_ASSET_RE = re.compile(
+    r"""["']([^"'\s<>]+\.(?:css|js|wasm)(?:\?[^"'\s<>]*)?)["']""",
+    re.IGNORECASE,
+)
+
+REPO_ORDER: tuple[str, ...] = ("core", "ui", "mic", "huahua")
+REPO_CONFIG: dict[str, tuple[str, str]] = {
+    "core": ("DECK_REPO_CORE", "deck-assistant"),
+    "ui": ("DECK_REPO_UI", "deck-assistant-ui-wasm"),
+    "mic": ("DECK_REPO_MIC", "deck-mic-pipeline"),
+    "huahua": ("DECK_REPO_HUAHUA", "huahua"),
+}
+PULLABLE_REPOS = frozenset({"core", "ui", "mic"})
+
+ALLOWED_SERVICES: tuple[str, ...] = (
+    "deck-assistant-voice.service",
+    "huahua-sidecar.service",
+    "huahua-ui.service",
+    "hermes-gateway.service",
+    "deck-mic-pipeline.service",
+    "deck-training-collect.service",
+)
+ALLOWED_SERVICES_SET = frozenset(ALLOWED_SERVICES)
+
+CommandRunner = Callable[
+    [list[str], pathlib.Path | None, float],
+    subprocess.CompletedProcess[str],
+]
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "repo_status",
+        "description": (
+            "Inspect git status and recent commits for one allowlisted repo "
+            "(core, ui, mic, huahua) or all existing allowlisted repos when omitted."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {
+                    "type": "string",
+                    "enum": list(REPO_ORDER),
+                    "description": "Optional repo key: 'core', 'ui', 'mic', or 'huahua'.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "repo_pull",
+        "description": (
+            "Run 'git pull --ff-only' in an allowlisted git repository "
+            "(core, ui, or mic). Rejects unknown repos and non-git directories."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {
+                    "type": "string",
+                    "enum": sorted(PULLABLE_REPOS),
+                    "description": "Repo key to fast-forward pull: 'core', 'ui', or 'mic'.",
+                },
+            },
+            "required": ["repo"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ui_build_deploy",
+        "description": (
+            "Build the WASM UI with 'trunk build --release', back up the live UI dir "
+            "to <ui_dir>.bak.self_improve, and deploy dist/* (preserving assets/ by default)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preserve_assets": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Preserve existing files under <ui_dir>/assets/ during deploy.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ui_self_test",
+        "description": (
+            "Probe <DECK_API_BASE>/api/health, check linked local .css/.js/.wasm assets "
+            "from <ui_dir>/index.html for HTTP 200 (rejecting '..', absolute, and external URLs), "
+            "and check <HUAHUA_UI_URL>/api/state (non-fatal if inactive)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ui_rollback",
+        "description": (
+            "Atomically restore <ui_dir> from <ui_dir>.bak.self_improve. "
+            "Fails cleanly if no backup exists."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "core_test_build_deploy",
+        "description": (
+            "Run 'cargo test --workspace' in core repo; if passing, build release binaries "
+            "deck-assistantd and deck-assistant, back up and atomically replace deck-assistantd, "
+            "restart deck-assistant-voice.service, and verify <DECK_API_BASE>/api/health."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "service_status",
+        "description": (
+            "Check 'systemctl --user is-active' for all allowlisted Deck Assistant services."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "service_restart",
+        "description": (
+            "Restart one strictly allowlisted systemd user service."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "service": {
+                    "type": "string",
+                    "enum": list(ALLOWED_SERVICES),
+                    "description": "Exact allowlisted systemd user unit name.",
+                },
+            },
+            "required": ["service"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def truncate_text(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return f"...[truncated {len(text) - limit} chars]...\n{text[-limit:]}"
+
+
+def default_cmd_runner(
+    argv: list[str],
+    cwd: pathlib.Path | None = None,
+    timeout: float = DEFAULT_CMD_TIMEOUT_SECS,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        cwd=str(cwd) if cwd is not None else None,
+        shell=False,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+class _AssetHTMLParser(html.parser.HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.candidates: list[str] = []
+        self._in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag_l == "link":
+            href = attr_map.get("href", "").strip()
+            if href:
+                self.candidates.append(href)
+        elif tag_l == "script":
+            src = attr_map.get("src", "").strip()
+            if src:
+                self.candidates.append(src)
+            else:
+                self._in_script = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and data:
+            for match in INLINE_ASSET_RE.finditer(data):
+                self.candidates.append(match.group(1).strip())
+
+
+def extract_html_asset_candidates(html_text: str) -> list[str]:
+    parser = _AssetHTMLParser()
+    parser.feed(html_text)
+    parser.close()
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in parser.candidates:
+        if item and item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return ordered
+
+
+def _fully_unquote(value: str, max_rounds: int = 4) -> str:
+    current = value
+    for _ in range(max_rounds):
+        decoded = urllib.parse.unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
+
+
+def classify_asset_url(raw: str) -> tuple[str | None, str | None]:
+    """Classify a candidate URL from index.html.
+
+    Returns:
+      (normalized_relative_path, None) for valid local .css/.js/.wasm assets.
+      (None, rejection_reason) for unsafe/external/absolute/traversal asset URLs.
+      (None, None) for non-asset URLs (not ending in .css/.js/.wasm).
+    """
+    cleaned_raw = raw.strip()
+    if not cleaned_raw:
+        return None, None
+
+    parsed = urllib.parse.urlsplit(cleaned_raw)
+    unquoted_path = _fully_unquote(parsed.path)
+    if not unquoted_path.lower().endswith(ALLOWED_ASSET_EXTENSIONS):
+        return None, None
+
+    if parsed.scheme or parsed.netloc or cleaned_raw.startswith("//"):
+        return None, "external URL"
+    if "\x00" in cleaned_raw or "\x00" in unquoted_path:
+        return None, "null byte in path"
+    if "\\" in cleaned_raw or "\\" in unquoted_path:
+        return None, "backslash not allowed"
+    if unquoted_path.startswith("/"):
+        return None, "absolute path not allowed"
+
+    parts = unquoted_path.split("/")
+    if any(part == ".." for part in parts):
+        return None, "path traversal not allowed"
+
+    norm_parts = [part for part in parts if part not in ("", ".")]
+    if not norm_parts:
+        return None, "empty asset path"
+
+    return "/".join(norm_parts), None
+
+
+def _reject_symlinks_in_tree(root: pathlib.Path) -> None:
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = pathlib.Path(dirpath)
+        for name in dirnames + filenames:
+            entry = base / name
+            if entry.is_symlink():
+                raise ValueError(f"refusing symlink in source directory: {entry}")
+
+
+def _replace_dir_atomic(stage_dir: pathlib.Path, target_dir: pathlib.Path) -> None:
+    if target_dir.is_symlink():
+        raise ValueError(f"refusing to replace symlink directory: {target_dir}")
+    old_dir: pathlib.Path | None = None
+    if target_dir.exists():
+        old_dir = target_dir.parent / f".{target_dir.name}.old.{uuid.uuid4().hex[:8]}"
+        os.rename(target_dir, old_dir)
+    try:
+        os.rename(stage_dir, target_dir)
+    except Exception:
+        if old_dir is not None and old_dir.exists() and not target_dir.exists():
+            os.rename(old_dir, target_dir)
+        raise
+    if old_dir is not None and old_dir.exists():
+        shutil.rmtree(old_dir)
+
+
+def _backup_directory(src_dir: pathlib.Path, backup_dir: pathlib.Path) -> None:
+    if src_dir.is_symlink():
+        raise ValueError(f"refusing to back up symlink directory: {src_dir}")
+    if backup_dir.is_symlink():
+        raise ValueError(f"refusing to overwrite symlink backup: {backup_dir}")
+    stage_backup = backup_dir.parent / f".{backup_dir.name}.tmp.{uuid.uuid4().hex[:8]}"
+    try:
+        shutil.copytree(src_dir, stage_backup, symlinks=True)
+        _replace_dir_atomic(stage_backup, backup_dir)
+    except Exception:
+        if stage_backup.exists():
+            shutil.rmtree(stage_backup, ignore_errors=True)
+        raise
+
+
+def _atomic_copy_file(src: pathlib.Path, dst: pathlib.Path) -> None:
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(f"source must be a regular file: {src}")
+    if dst.is_symlink():
+        raise ValueError(f"refusing to replace symlink file: {dst}")
+    tmp = dst.parent / f"{dst.name}.new"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+class SelfImproveRunner:
+    def __init__(
+        self,
+        env: Mapping[str, str] | None = None,
+        cmd_runner: CommandRunner | None = None,
+        http_timeout: float = DEFAULT_HTTP_TIMEOUT_SECS,
+        health_retries: int = DEFAULT_HEALTH_RETRIES,
+        health_retry_delay: float = DEFAULT_HEALTH_RETRY_DELAY,
+    ) -> None:
+        self._env = os.environ if env is None else env
+        self._cmd_runner = cmd_runner or default_cmd_runner
+        self._http_timeout = http_timeout
+        self._health_retries = max(1, health_retries)
+        self._health_retry_delay = max(0.0, health_retry_delay)
+
+    def _get_path(self, env_key: str, default_path: pathlib.Path) -> pathlib.Path:
+        raw = str(self._env.get(env_key, "") or "").strip()
+        if raw:
+            return pathlib.Path(raw).expanduser()
+        return default_path
+
+    def repo_path(self, repo: str) -> pathlib.Path:
+        if repo not in REPO_CONFIG:
+            raise ValueError(f"unknown repo '{repo}'; allowed: {', '.join(REPO_ORDER)}")
+        env_key, folder = REPO_CONFIG[repo]
+        return self._get_path(env_key, pathlib.Path.home() / folder)
+
+    def ui_dir(self) -> pathlib.Path:
+        path = self._get_path(
+            "DECK_UI_DIR",
+            pathlib.Path.home() / ".local" / "share" / "deck-assistant" / "ui",
+        )
+        if not path.name:
+            raise ValueError(f"invalid UI directory: {path}")
+        return path
+
+    def ui_backup_dir(self, ui_dir: pathlib.Path | None = None) -> pathlib.Path:
+        base = ui_dir or self.ui_dir()
+        return base.parent / f"{base.name}{BACKUP_SUFFIX}"
+
+    def bin_dir(self) -> pathlib.Path:
+        return self._get_path("DECK_BIN_DIR", pathlib.Path.home() / ".local" / "bin")
+
+    def api_base(self) -> str:
+        raw = str(self._env.get("DECK_API_BASE", "") or "").strip().rstrip("/")
+        return raw or "http://127.0.0.1:8930"
+
+    def huahua_ui_url(self) -> str:
+        raw = str(self._env.get("HUAHUA_UI_URL", "") or "").strip().rstrip("/")
+        return raw or "http://127.0.0.1:8950"
+
+    def _run(
+        self,
+        argv: list[str],
+        cwd: pathlib.Path | None = None,
+        timeout: float = DEFAULT_CMD_TIMEOUT_SECS,
+    ) -> dict[str, Any]:
+        try:
+            proc = self._cmd_runner(argv, cwd, timeout)
+            return {
+                "returncode": proc.returncode,
+                "stdout": truncate_text(proc.stdout or ""),
+                "stderr": truncate_text(proc.stderr or ""),
+            }
+        except FileNotFoundError as exc:
+            return {
+                "returncode": 127,
+                "stdout": "",
+                "stderr": f"command not found: {exc.filename or argv[0]}",
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "returncode": -1,
+                "stdout": "",
+                "stderr": f"command timed out after {timeout}s",
+            }
+        except OSError as exc:
+            return {
+                "returncode": -1,
+                "stdout": "",
+                "stderr": str(exc),
+            }
+
+    def _http_get(self, url: str) -> dict[str, Any]:
+        req = urllib.request.Request(url, method="GET", headers={"Accept": "*/*"})
+        try:
+            with urllib.request.urlopen(req, timeout=self._http_timeout) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+                return {
+                    "url": url,
+                    "status": int(status),
+                    "ok": int(status) == 200,
+                }
+        except urllib.error.HTTPError as exc:
+            return {
+                "url": url,
+                "status": int(exc.code),
+                "ok": False,
+                "error": f"HTTP {exc.code}: {exc.reason}",
+            }
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", str(exc))
+            return {
+                "url": url,
+                "status": None,
+                "ok": False,
+                "error": str(reason),
+            }
+
+    def _probe_health_with_retry(self, retries: int = 1) -> dict[str, Any]:
+        url = f"{self.api_base()}/api/health"
+        last: dict[str, Any] = {"url": url, "status": None, "ok": False, "error": "not run"}
+        for attempt in range(max(1, retries)):
+            last = self._http_get(url)
+            if last["ok"]:
+                return last
+            if attempt + 1 < retries and self._health_retry_delay > 0:
+                time.sleep(self._health_retry_delay)
+        return last
+
+    def _single_repo_status(self, repo: str, path: pathlib.Path) -> dict[str, Any]:
+        info: dict[str, Any] = {
+            "repo": repo,
+            "path": str(path),
+            "exists": path.is_dir(),
+        }
+        if not path.is_dir():
+            info["is_git_repo"] = False
+            info["ok"] = False
+            info["error"] = f"directory does not exist: {path}"
+            return info
+
+        is_git = (path / ".git").exists()
+        info["is_git_repo"] = is_git
+        if not is_git:
+            info["ok"] = True
+            info["note"] = "not a git repository"
+            return info
+
+        status_res = self._run(["git", "status", "--short", "--branch"], cwd=path)
+        log_res = self._run(["git", "log", "-n", "5", "--oneline"], cwd=path)
+        info["status"] = status_res["stdout"].rstrip()
+        info["status_returncode"] = status_res["returncode"]
+        info["log"] = log_res["stdout"].rstrip()
+        info["log_returncode"] = log_res["returncode"]
+        info["ok"] = status_res["returncode"] == 0 and log_res["returncode"] == 0
+        errors = [
+            msg
+            for msg in (status_res["stderr"].strip(), log_res["stderr"].strip())
+            if msg
+        ]
+        if errors:
+            info["stderr"] = "\n".join(errors)
+        return info
+
+    def repo_status(self, repo: str | None = None) -> tuple[bool, dict[str, Any]]:
+        if repo is not None and repo != "":
+            if not isinstance(repo, str):
+                raise ValueError("repo must be a string")
+            key = repo.strip()
+            path = self.repo_path(key)
+            if not path.is_dir():
+                return True, {"error": f"repo '{key}' directory does not exist: {path}"}
+            info = self._single_repo_status(key, path)
+            return (not info["ok"]), info
+
+        repos: dict[str, dict[str, Any]] = {}
+        missing: list[str] = []
+        for key in REPO_ORDER:
+            path = self.repo_path(key)
+            if not path.is_dir():
+                missing.append(key)
+                continue
+            repos[key] = self._single_repo_status(key, path)
+        result: dict[str, Any] = {"ok": True, "repos": repos}
+        if missing:
+            result["missing"] = missing
+        return False, result
+
+    def repo_pull(self, repo: Any) -> tuple[bool, dict[str, Any]]:
+        if not isinstance(repo, str) or not repo.strip():
+            raise ValueError(f"repo is required; allowed: {', '.join(sorted(PULLABLE_REPOS))}")
+        key = repo.strip()
+        if key not in PULLABLE_REPOS:
+            raise ValueError(
+                f"repo '{key}' is not pullable; allowed: {', '.join(sorted(PULLABLE_REPOS))}"
+            )
+        path = self.repo_path(key)
+        if not path.is_dir():
+            return True, {"error": f"repo '{key}' directory does not exist: {path}"}
+        if not (path / ".git").exists():
+            return True, {"error": f"repo '{key}' is not a git repository: {path}"}
+
+        res = self._run(["git", "pull", "--ff-only"], cwd=path)
+        ok = res["returncode"] == 0
+        return (not ok), {
+            "ok": ok,
+            "repo": key,
+            "path": str(path),
+            **res,
+        }
+
+    def ui_build_deploy(self, preserve_assets: bool = True) -> tuple[bool, dict[str, Any]]:
+        if not isinstance(preserve_assets, bool):
+            raise ValueError("preserve_assets must be a boolean")
+
+        ui_repo = self.repo_path("ui")
+        if not ui_repo.is_dir():
+            return True, {"error": f"ui repo directory does not exist: {ui_repo}"}
+
+        build_res = self._run(
+            ["trunk", "build", "--release"],
+            cwd=ui_repo,
+            timeout=DEFAULT_BUILD_TIMEOUT_SECS,
+        )
+        if build_res["returncode"] != 0:
+            return True, {
+                "ok": False,
+                "stage": "build",
+                "ui_repo": str(ui_repo),
+                **build_res,
+            }
+
+        dist_dir = ui_repo / "dist"
+        if not dist_dir.is_dir():
+            return True, {
+                "ok": False,
+                "stage": "validate_dist",
+                "error": f"build succeeded but dist directory missing: {dist_dir}",
+            }
+        _reject_symlinks_in_tree(dist_dir)
+
+        live_ui = self.ui_dir()
+        backup_dir = self.ui_backup_dir(live_ui)
+        live_ui.parent.mkdir(parents=True, exist_ok=True)
+
+        backup_created = False
+        if live_ui.exists():
+            _backup_directory(live_ui, backup_dir)
+            backup_created = True
+
+        stage_dir = live_ui.parent / f".{live_ui.name}.stage.{uuid.uuid4().hex[:8]}"
+        try:
+            shutil.copytree(dist_dir, stage_dir, symlinks=False)
+            live_assets = live_ui / "assets"
+            if preserve_assets and live_assets.is_dir() and not live_assets.is_symlink():
+                shutil.copytree(
+                    live_assets,
+                    stage_dir / "assets",
+                    symlinks=True,
+                    dirs_exist_ok=True,
+                )
+            copied_entries = sorted(p.name for p in stage_dir.iterdir())
+            _replace_dir_atomic(stage_dir, live_ui)
+        except Exception:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+
+        return False, {
+            "ok": True,
+            "stage": "deploy",
+            "ui_repo": str(ui_repo),
+            "ui_dir": str(live_ui),
+            "backup_path": str(backup_dir),
+            "backup_created": backup_created,
+            "preserve_assets": preserve_assets,
+            "copied_entries": copied_entries,
+            "build_stdout": build_res["stdout"],
+            "build_stderr": build_res["stderr"],
+        }
+
+    def ui_self_test(self) -> tuple[bool, dict[str, Any]]:
+        api_base = self.api_base()
+        health = self._http_get(f"{api_base}/api/health")
+
+        live_ui = self.ui_dir()
+        index_path = live_ui / "index.html"
+        assets_checked: list[dict[str, Any]] = []
+        rejected_assets: list[dict[str, str]] = []
+        index_error: str | None = None
+
+        if not index_path.is_file():
+            index_error = f"index.html not found: {index_path}"
+        else:
+            html_text = index_path.read_text(encoding="utf-8", errors="replace")
+            for raw in extract_html_asset_candidates(html_text):
+                rel, reason = classify_asset_url(raw)
+                if reason is not None:
+                    rejected_assets.append({"raw": raw, "reason": reason})
+                    continue
+                if rel is None:
+                    continue
+                asset_url = f"{api_base}/{urllib.parse.quote(rel, safe='/._-')}"
+                probe = self._http_get(asset_url)
+                assets_checked.append({"asset": rel, **probe})
+
+        huahua_probe = self._http_get(f"{self.huahua_ui_url()}/api/state")
+        huahua_info = {
+            **huahua_probe,
+            "active": huahua_probe["ok"],
+            "non_fatal": True,
+        }
+
+        all_assets_ok = all(item["ok"] for item in assets_checked)
+        ok = health["ok"] and index_error is None and all_assets_ok
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "health": health,
+            "index_html": str(index_path),
+            "assets_checked": assets_checked,
+            "rejected_assets": rejected_assets,
+            "huahua_ui": huahua_info,
+        }
+        if index_error is not None:
+            payload["index_error"] = index_error
+        return (not ok), payload
+
+    def ui_rollback(self) -> tuple[bool, dict[str, Any]]:
+        live_ui = self.ui_dir()
+        backup_dir = self.ui_backup_dir(live_ui)
+        if not backup_dir.is_dir() or backup_dir.is_symlink():
+            return True, {"error": f"no UI backup found at {backup_dir}"}
+
+        live_ui.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = live_ui.parent / f".{live_ui.name}.rollback.{uuid.uuid4().hex[:8]}"
+        try:
+            shutil.copytree(backup_dir, stage_dir, symlinks=True)
+            _replace_dir_atomic(stage_dir, live_ui)
+        except Exception:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+
+        return False, {
+            "ok": True,
+            "ui_dir": str(live_ui),
+            "restored_from": str(backup_dir),
+        }
+
+    def core_test_build_deploy(self) -> tuple[bool, dict[str, Any]]:
+        core_repo = self.repo_path("core")
+        if not core_repo.is_dir():
+            return True, {"error": f"core repo directory does not exist: {core_repo}"}
+
+        test_res = self._run(
+            ["cargo", "test", "--workspace"],
+            cwd=core_repo,
+            timeout=DEFAULT_BUILD_TIMEOUT_SECS,
+        )
+        if test_res["returncode"] != 0:
+            return True, {
+                "ok": False,
+                "stage": "test",
+                "core_repo": str(core_repo),
+                **test_res,
+            }
+
+        build_res = self._run(
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--bin",
+                "deck-assistantd",
+                "--bin",
+                "deck-assistant",
+            ],
+            cwd=core_repo,
+            timeout=DEFAULT_BUILD_TIMEOUT_SECS,
+        )
+        if build_res["returncode"] != 0:
+            return True, {
+                "ok": False,
+                "stage": "build",
+                "core_repo": str(core_repo),
+                **build_res,
+            }
+
+        src_bin = core_repo / "target" / "release" / "deck-assistantd"
+        if not src_bin.is_file() or src_bin.is_symlink():
+            return True, {
+                "ok": False,
+                "stage": "validate_binary",
+                "error": f"built binary missing or invalid: {src_bin}",
+            }
+
+        bin_dir = self.bin_dir()
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        dest_bin = bin_dir / "deck-assistantd"
+        backup_bin = bin_dir / f"deck-assistantd{BACKUP_SUFFIX}"
+
+        backup_created = False
+        if dest_bin.exists():
+            _atomic_copy_file(dest_bin, backup_bin)
+            backup_created = True
+
+        _atomic_copy_file(src_bin, dest_bin)
+
+        restart_res = self._run(
+            ["systemctl", "--user", "restart", "deck-assistant-voice.service"],
+            timeout=DEFAULT_CMD_TIMEOUT_SECS,
+        )
+        if restart_res["returncode"] != 0:
+            return True, {
+                "ok": False,
+                "stage": "restart",
+                "deployed_path": str(dest_bin),
+                "backup_path": str(backup_bin),
+                "backup_created": backup_created,
+                **restart_res,
+            }
+
+        health = self._probe_health_with_retry(retries=self._health_retries)
+        ok = health["ok"]
+        return (not ok), {
+            "ok": ok,
+            "stage": "health" if not ok else "complete",
+            "deployed_path": str(dest_bin),
+            "backup_path": str(backup_bin),
+            "backup_created": backup_created,
+            "health": health,
+            "test_stdout": test_res["stdout"],
+            "build_stdout": build_res["stdout"],
+        }
+
+    def service_status(self) -> tuple[bool, dict[str, Any]]:
+        services: dict[str, dict[str, Any]] = {}
+        for unit in ALLOWED_SERVICES:
+            res = self._run(["systemctl", "--user", "is-active", unit])
+            state = res["stdout"].strip() or res["stderr"].strip() or "unknown"
+            services[unit] = {
+                "active": res["returncode"] == 0 and state == "active",
+                "state": state,
+                "returncode": res["returncode"],
+            }
+        return False, {"ok": True, "services": services}
+
+    def service_restart(self, service: Any) -> tuple[bool, dict[str, Any]]:
+        if not isinstance(service, str) or not service.strip():
+            raise ValueError("service is required")
+        unit = service.strip()
+        if unit not in ALLOWED_SERVICES_SET:
+            raise ValueError(
+                f"service '{unit}' is not allowlisted; allowed: {', '.join(ALLOWED_SERVICES)}"
+            )
+        res = self._run(["systemctl", "--user", "restart", unit])
+        ok = res["returncode"] == 0
+        return (not ok), {
+            "ok": ok,
+            "service": unit,
+            **res,
+        }
+
+
+def handle_tool_call(
+    runner: SelfImproveRunner,
+    name: str,
+    arguments: dict[str, Any] | None,
+) -> tuple[bool, dict[str, Any]]:
+    if arguments is not None and not isinstance(arguments, dict):
+        return True, {"error": "arguments must be an object"}
+    args = arguments or {}
+    try:
+        if name == "repo_status":
+            return runner.repo_status(args.get("repo"))
+        if name == "repo_pull":
+            return runner.repo_pull(args.get("repo"))
+        if name == "ui_build_deploy":
+            preserve = args.get("preserve_assets", True)
+            return runner.ui_build_deploy(preserve_assets=preserve)
+        if name == "ui_self_test":
+            return runner.ui_self_test()
+        if name == "ui_rollback":
+            return runner.ui_rollback()
+        if name == "core_test_build_deploy":
+            return runner.core_test_build_deploy()
+        if name == "service_status":
+            return runner.service_status()
+        if name == "service_restart":
+            return runner.service_restart(args.get("service"))
+        return True, {"error": f"unknown tool: {name}"}
+    except Exception as exc:
+        return True, {"error": str(exc)}
+
+
+def handle_rpc_message(
+    msg: dict[str, Any],
+    runner: SelfImproveRunner,
+) -> dict[str, Any] | None:
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    has_id = "id" in msg and msg_id is not None
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+    if method == "notifications/initialized" or (isinstance(method, str) and not has_id):
+        return None
+
+    if not isinstance(method, str):
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {"code": -32600, "message": "Invalid Request"},
+        }
+
+    if method == "initialize":
+        client_version = params.get("protocolVersion")
+        negotiated = (
+            client_version
+            if isinstance(client_version, str) and client_version
+            else PROTOCOL_VERSION
+        )
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "protocolVersion": negotiated,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": SERVER_INFO,
+            },
+        }
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+    if method == "tools/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {"tools": TOOLS},
+        }
+
+    if method == "tools/call":
+        name = params.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32602, "message": "tools/call requires string 'name'"},
+            }
+        is_error, payload = handle_tool_call(runner, name.strip(), params.get("arguments"))
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(payload, ensure_ascii=False),
+                    }
+                ],
+                "isError": is_error,
+            },
+        }
+
+    return {
+        "jsonrpc": "2.0",
+        "id": msg_id,
+        "error": {"code": -32601, "message": f"Method not found: {method}"},
+    }
+
+
+def main() -> int:
+    runner = SelfImproveRunner()
+    stdin = sys.stdin.buffer
+    stdout = sys.stdout.buffer
+
+    while True:
+        line = stdin.readline()
+        if not line:
+            break
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            msg = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            stdout.write(json.dumps(err_resp, ensure_ascii=False).encode("utf-8") + b"\n")
+            stdout.flush()
+            continue
+
+        if not isinstance(msg, dict):
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request"},
+            }
+            stdout.write(json.dumps(err_resp, ensure_ascii=False).encode("utf-8") + b"\n")
+            stdout.flush()
+            continue
+
+        resp = handle_rpc_message(msg, runner)
+        if resp is not None:
+            stdout.write(json.dumps(resp, ensure_ascii=False).encode("utf-8") + b"\n")
+            stdout.flush()
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
