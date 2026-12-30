@@ -23,6 +23,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 
 use crate::hardware;
+use crate::hs_services::HsServicesClient;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -111,6 +112,7 @@ pub struct ControlFrameResult {
     pub ok: bool,
     pub kind: &'static str,
     pub decision: Option<ArbiterDecision>,
+    pub decision_floor_state: FloorState,
     pub floor_state: FloorState,
     pub assistant_state: AssistantState,
     pub topic_epoch: u64,
@@ -320,6 +322,7 @@ pub struct AppState {
     pub screen_power: Arc<hardware::ScreenPowerManager>,
     pub continuous_voice: Mutex<ContinuousVoiceRuntime>,
     pub control_tx: mpsc::UnboundedSender<ControlFrame>,
+    pub hs_services: Arc<HsServicesClient>,
 }
 
 impl AppState {
@@ -441,6 +444,7 @@ impl AppState {
             screen_power,
             continuous_voice: Mutex::new(ContinuousVoiceRuntime::default()),
             control_tx,
+            hs_services: Arc::new(HsServicesClient::from_env()),
         })
     }
 
@@ -880,6 +884,7 @@ impl AppState {
                 ok: true,
                 kind,
                 decision,
+                decision_floor_state: prev_state,
                 floor_state: rt.fsm.state,
                 assistant_state: rt.fsm.state.to_assistant_state(),
                 topic_epoch: rt.fsm.topic_epoch,

@@ -1,5 +1,6 @@
 mod audio_loop;
 mod hardware;
+mod hs_services;
 mod ipc;
 mod smarthome;
 mod state;
