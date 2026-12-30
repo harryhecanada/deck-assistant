@@ -27,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -86,6 +87,19 @@ TTS_LOCAL_MODEL = os.environ.get("DECK_TTS_LOCAL_MODEL", "auto").strip().lower()
 TTS_EDGE_VOICE = os.environ.get("DECK_TTS_EDGE_VOICE", "zh-CN-XiaoxiaoNeural").strip()
 TTS_EDGE_SR = 24000
 TTS_EDGE_TIMEOUT = float(os.environ.get("DECK_TTS_EDGE_TIMEOUT", "5.0"))
+TTS_QWEN_URL = os.environ.get("DECK_TTS_QWEN_URL", "http://127.0.0.1:8935").rstrip("/")
+TTS_QWEN_VOICE = os.environ.get("DECK_TTS_QWEN_VOICE", "xiaoxiao").strip()
+TTS_QWEN_LANG = os.environ.get("DECK_TTS_QWEN_LANG", "auto").strip()
+TTS_QWEN_DIR = Path(
+    os.environ.get(
+        "DECK_TTS_QWEN_DIR",
+        str(Path.home() / ".local/share/deck-assistant/models/qwen3-tts-0.6b-clone"),
+    )
+)
+TTS_QWEN_SR = 24000
+TTS_QWEN_SEED = int(os.environ.get("DECK_TTS_QWEN_SEED", "42"))
+TTS_QWEN_TIMEOUT = float(os.environ.get("DECK_TTS_QWEN_TIMEOUT", "15.0"))
+TTS_QWEN_GAIN = float(os.environ.get("DECK_TTS_QWEN_GAIN", "1.10"))
 TTS_TARGET_PEAK = 0.85
 TTS_MAX_GAIN = 4.0
 
@@ -267,6 +281,91 @@ def normalize_pcm_s16(
         return np.zeros(arr.size, dtype=np.int16).tobytes()
     gain = min(target_peak / peak, max_gain)
     return (np.clip(arr * gain, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+
+def declick_leading_pcm(
+    pcm: bytes,
+    sr: int = 24000,
+    max_skip_ms: float = 70.0,
+    fade_ms: float = 15.0,
+) -> bytes:
+    """Trim a leading codec pop followed by a quiet valley and apply a linear fade-in."""
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return b""
+    samples = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    win = max(1, int(sr * 0.005))
+    max_skip_samples = int(sr * max_skip_ms / 1000.0)
+    if samples.size > win and max_skip_samples > win:
+        w0_peak = float(np.max(np.abs(samples[:win])))
+        if w0_peak >= 0.05:
+            limit = min(samples.size, max_skip_samples)
+            for start in range(win, limit, win):
+                end = min(samples.size, start + win)
+                if float(np.max(np.abs(samples[start:end]))) <= 0.025:
+                    samples = samples[start:].copy()
+                    break
+    fade_len = min(samples.size, max(0, int(sr * fade_ms / 1000.0)))
+    if fade_len > 0:
+        samples[:fade_len] *= np.linspace(0.0, 1.0, fade_len, dtype=np.float32)
+    return (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+
+def apply_pcm_gain_s16(pcm: bytes, gain: float = 1.10, peak_limit: float = 0.95) -> bytes:
+    """Scale s16le PCM safely and clip to [-peak_limit, peak_limit]."""
+    if not pcm:
+        return b""
+    if gain == 1.0:
+        return pcm
+    usable = len(pcm) - (len(pcm) % 2)
+    if usable <= 0:
+        return b""
+    samples = np.frombuffer(pcm[:usable], dtype="<i2").astype(np.float32) / 32768.0
+    scaled = np.clip(samples * np.float32(gain), -float(peak_limit), float(peak_limit))
+    return (scaled * 32767.0).astype("<i2").tobytes()
+
+
+def qwen_max_new_tokens(text: str) -> int:
+    """Bound Qwen3-TTS token generation budget from clause text length."""
+    return min(384, max(80, len((text or "").strip()) * 10))
+
+
+def voice_list_contains(payload: object, voice_name: str) -> bool:
+    """Check whether a /v1/audio/voices payload contains voice_name."""
+    target = (voice_name or "").strip()
+    if not target:
+        return False
+    items: object
+    if isinstance(payload, dict):
+        items = payload.get("voices") if isinstance(payload.get("voices"), list) else payload.get("data")
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        return False
+    if not isinstance(items, list):
+        return False
+    for item in items:
+        if isinstance(item, str) and item.strip() == target:
+            return True
+        if isinstance(item, dict):
+            for key in ("name", "id"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip() == target:
+                    return True
+    return False
+
+
+def build_qwen_register_payload(name: str, voice_dir: Path) -> dict[str, str]:
+    """Read {name}.{txt,spk,rvq} from voice_dir into /v1/audio/voices registration JSON."""
+    ref_text = (voice_dir / f"{name}.txt").read_text(encoding="utf-8").strip()
+    spk_b64 = base64.b64encode((voice_dir / f"{name}.spk").read_bytes()).decode("ascii")
+    rvq_b64 = base64.b64encode((voice_dir / f"{name}.rvq").read_bytes()).decode("ascii")
+    return {
+        "name": name,
+        "ref_text": ref_text,
+        "spk_b64": spk_b64,
+        "rvq_b64": rvq_b64,
+    }
 
 
 # ---------------------------------------------------------------- daemon IPC
@@ -835,6 +934,155 @@ def cache_ack_local(tts) -> tuple[bytes, int]:
     return normalize_pcm_s16(np.array(a.samples, dtype=np.float32)), tts.sample_rate
 
 
+_QWEN_VOICE_LOCK = threading.Lock()
+_QWEN_REGISTERED_VOICES: set[tuple[str, str]] = set()
+
+
+def _invalidate_qwen_voice(base_url: str, voice_name: str) -> None:
+    key = (base_url.rstrip("/"), voice_name)
+    with _QWEN_VOICE_LOCK:
+        _QWEN_REGISTERED_VOICES.discard(key)
+
+
+def ensure_qwen_voice_registered(
+    base_url: str = TTS_QWEN_URL,
+    voice_name: str = TTS_QWEN_VOICE,
+    voice_dir: Path = TTS_QWEN_DIR,
+    timeout: float = 5.0,
+) -> None:
+    """Ensure voice_name is registered on qwentts.cpp tts-server, caching per (base_url, voice_name)."""
+    base = base_url.rstrip("/")
+    key = (base, voice_name)
+    with _QWEN_VOICE_LOCK:
+        if key in _QWEN_REGISTERED_VOICES:
+            return
+        with urllib.request.urlopen(f"{base}/v1/audio/voices", timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if voice_list_contains(payload, voice_name):
+            _QWEN_REGISTERED_VOICES.add(key)
+            return
+        reg_body = json.dumps(
+            build_qwen_register_payload(voice_name, voice_dir),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base}/v1/audio/voices",
+            data=reg_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            resp.read()
+        _QWEN_REGISTERED_VOICES.add(key)
+        log.info("[tts] registered qwen voice %r at %s", voice_name, base)
+
+
+def _qwen_speech_request(text: str) -> urllib.request.Request:
+    body = json.dumps(
+        {
+            "input": text,
+            "voice": TTS_QWEN_VOICE,
+            "language": TTS_QWEN_LANG,
+            "response_format": "pcm",
+            "seed": TTS_QWEN_SEED,
+            "max_new_tokens": qwen_max_new_tokens(text),
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return urllib.request.Request(
+        f"{TTS_QWEN_URL}/v1/audio/speech",
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+
+def fetch_qwen_pcm(text: str, timeout: float = TTS_QWEN_TIMEOUT) -> tuple[bytes, int, str]:
+    """Synthesize full PCM via Qwen3-TTS, declick leading pop, and apply fixed gain."""
+    ensure_qwen_voice_registered(TTS_QWEN_URL, TTS_QWEN_VOICE, TTS_QWEN_DIR)
+    req = _qwen_speech_request(text)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+    except Exception:
+        _invalidate_qwen_voice(TTS_QWEN_URL, TTS_QWEN_VOICE)
+        raise
+    if not raw or len(raw) % 2 != 0:
+        raise RuntimeError(f"invalid qwen PCM length={len(raw)}")
+    pcm = apply_pcm_gain_s16(declick_leading_pcm(raw, sr=TTS_QWEN_SR), gain=TTS_QWEN_GAIN)
+    if not pcm or len(pcm) % 2 != 0:
+        raise RuntimeError(f"invalid processed qwen PCM length={len(pcm)}")
+    return pcm, TTS_QWEN_SR, "qwen"
+
+
+def stream_qwen_pcm(
+    text: str,
+    stop_ev: threading.Event,
+    timeout: float = TTS_QWEN_TIMEOUT,
+) -> Iterator[tuple[bytes, int, str]]:
+    """Stream s16le 24 kHz PCM chunks from Qwen3-TTS, declicking the first 80 ms."""
+    if stop_ev.is_set():
+        return
+    ensure_qwen_voice_registered(TTS_QWEN_URL, TTS_QWEN_VOICE, TTS_QWEN_DIR)
+    req = _qwen_speech_request(text)
+    min_head = int(TTS_QWEN_SR * 0.08) * 2
+    head_buf = bytearray()
+    head_emitted = False
+    emitted_any = False
+    carry = b""
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            while not stop_ev.is_set():
+                raw = r.read(4096)
+                if not raw or stop_ev.is_set():
+                    break
+                data = carry + raw
+                if len(data) % 2 != 0:
+                    carry = data[-1:]
+                    data = data[:-1]
+                else:
+                    carry = b""
+                if not data:
+                    continue
+                if not head_emitted:
+                    head_buf.extend(data)
+                    if len(head_buf) >= min_head:
+                        chunk = apply_pcm_gain_s16(
+                            declick_leading_pcm(bytes(head_buf), sr=TTS_QWEN_SR),
+                            gain=TTS_QWEN_GAIN,
+                        )
+                        head_emitted = True
+                        head_buf.clear()
+                        if chunk:
+                            emitted_any = True
+                            yield chunk, TTS_QWEN_SR, "qwen"
+                else:
+                    chunk = apply_pcm_gain_s16(data, gain=TTS_QWEN_GAIN)
+                    if chunk:
+                        emitted_any = True
+                        yield chunk, TTS_QWEN_SR, "qwen"
+        if not stop_ev.is_set() and not head_emitted:
+            if head_buf:
+                chunk = apply_pcm_gain_s16(
+                    declick_leading_pcm(bytes(head_buf), sr=TTS_QWEN_SR),
+                    gain=TTS_QWEN_GAIN,
+                )
+                head_buf.clear()
+                if chunk:
+                    emitted_any = True
+                    yield chunk, TTS_QWEN_SR, "qwen"
+            if not emitted_any:
+                raise RuntimeError("qwen TTS returned empty PCM stream")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404 or not emitted_any:
+            _invalidate_qwen_voice(TTS_QWEN_URL, TTS_QWEN_VOICE)
+        raise
+    except Exception:
+        if not emitted_any:
+            _invalidate_qwen_voice(TTS_QWEN_URL, TTS_QWEN_VOICE)
+        raise
+
+
 def fetch_edge_pcm(text: str, timeout: float = TTS_EDGE_TIMEOUT) -> tuple[bytes, int, str]:
     url = f"{TTS_PCM_URL}?voice={urllib.parse.quote(TTS_EDGE_VOICE)}&text={urllib.parse.quote(text)}"
     with urllib.request.urlopen(url, timeout=timeout) as r:
@@ -847,6 +1095,20 @@ def fetch_edge_pcm(text: str, timeout: float = TTS_EDGE_TIMEOUT) -> tuple[bytes,
 
 
 def load_ack_pcm(tts) -> tuple[bytes, int]:
+    if TTS_ENGINE == "qwen":
+        pcm_path = STATE_DIR / f"ack_zai_qwen_{TTS_QWEN_VOICE}_24k.pcm"
+        if pcm_path.exists() and pcm_path.stat().st_size > 1000:
+            log.info("[init] ack loaded from local qwen cache (%d bytes, %d Hz)", pcm_path.stat().st_size, TTS_QWEN_SR)
+            return pcm_path.read_bytes(), TTS_QWEN_SR
+        try:
+            pcm, sr, _ = fetch_qwen_pcm(ACK_TEXT, timeout=15.0)
+            tmp = pcm_path.with_suffix(".pcm.part")
+            tmp.write_bytes(pcm)
+            tmp.replace(pcm_path)
+            log.info("[init] ack fetched from qwen TTS (%d bytes, %d Hz)", len(pcm), sr)
+            return pcm, sr
+        except Exception as exc:
+            log.warning("[init] ack qwen-tts fetch failed (%s); using local TTS", exc)
     if TTS_ENGINE == "edge":
         pcm_path = STATE_DIR / "ack_zai_xiaoxiao_24k.pcm"
         if pcm_path.exists() and pcm_path.stat().st_size > 1000:
@@ -974,7 +1236,9 @@ class StreamingSpeaker:
         self.stop_ev.clear()
         self.first_audio_ts = None
         self.done_ts = None
-        audio_q: queue.Queue[tuple[bytes, int, str, float, str] | None] = queue.Queue(maxsize=2)
+        audio_q: queue.Queue[tuple[bytes, int, str, float, str] | None] = queue.Queue(
+            maxsize=8 if TTS_ENGINE == "qwen" else 2
+        )
 
         def _put_audio(item: tuple[bytes, int, str, float, str] | None) -> bool:
             while not self.stop_ev.is_set():
@@ -998,6 +1262,30 @@ class StreamingSpeaker:
                     if not clean:
                         continue
                     t0 = time.monotonic()
+                    if TTS_ENGINE == "qwen":
+                        emitted = False
+                        try:
+                            for pcm, sr, src in stream_qwen_pcm(clean, self.stop_ev):
+                                if self.stop_ev.is_set():
+                                    return
+                                if not pcm:
+                                    continue
+                                synth_ms = (time.monotonic() - t0) * 1000.0 if not emitted else 0.0
+                                emitted = True
+                                if not _put_audio((pcm, sr, clean, synth_ms, src)):
+                                    return
+                        except Exception as exc:
+                            if not self.stop_ev.is_set():
+                                if not emitted:
+                                    log.warning("[tts] qwen fallback -> local: %s", exc)
+                                    pcm, sr, src = self._synth_clause(clean)
+                                    synth_ms = (time.monotonic() - t0) * 1000.0
+                                    if not self.stop_ev.is_set() and pcm:
+                                        if not _put_audio((pcm, sr, clean, synth_ms, src)):
+                                            return
+                                else:
+                                    log.warning("[tts] qwen stream interrupted: %s", exc)
+                        continue
                     pcm, sr, src = self._synth_clause(clean)
                     synth_ms = (time.monotonic() - t0) * 1000.0
                     if self.stop_ev.is_set() or not pcm:

@@ -1,12 +1,18 @@
 """Unit tests for speech_worker pure helpers (ASR preprocessing, SSE, hybrid routing)."""
 from __future__ import annotations
 
+import base64
+import io
+import json
 import math
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -224,6 +230,292 @@ class TestLocalTtsSelection(unittest.TestCase):
         self.assertEqual(sw._local_tts_params(types.SimpleNamespace(sample_rate=44100, num_speakers=4)), (0, 1.0))
         self.assertEqual(sw._local_tts_params(types.SimpleNamespace(sample_rate=8000, num_speakers=1)), (0, 1.0))
         self.assertEqual(sw._local_tts_params(types.SimpleNamespace(sample_rate=8000, num_speakers=174)), (sw.TTS_SID, 1.08))
+
+
+class TestQwenTtsHelpers(unittest.TestCase):
+    @staticmethod
+    def _to_s16_bytes(samples: np.ndarray) -> bytes:
+        return (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+
+    @staticmethod
+    def _from_s16_bytes(pcm: bytes) -> np.ndarray:
+        return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+
+    def test_declick_strips_leading_pop_and_fades_in(self) -> None:
+        sr = 24000
+        pop = np.full(int(sr * 0.050), 0.35, dtype=np.float32)
+        valley = np.full(int(sr * 0.015), 0.002, dtype=np.float32)
+        speech = np.full(int(sr * 0.100), 0.25, dtype=np.float32)
+        raw = self._to_s16_bytes(np.concatenate([pop, valley, speech]))
+
+        out_bytes = sw.declick_leading_pcm(raw, sr=sr, max_skip_ms=70.0, fade_ms=15.0)
+        out = self._from_s16_bytes(out_bytes)
+
+        expected_samples = len(valley) + len(speech)
+        self.assertEqual(out.size, expected_samples)
+        self.assertEqual(int.from_bytes(out_bytes[:2], "little", signed=True), 0)
+        # Speech segment (after the 15 ms valley fade-in) should be preserved intact.
+        self.assertAlmostEqual(float(np.mean(out[len(valley) :])), 0.25, delta=1e-3)
+
+    def test_declick_preserves_clean_speech_with_fade_only(self) -> None:
+        sr = 24000
+        t = np.arange(int(sr * 0.120), dtype=np.float32) / sr
+        # Continuous 440 Hz tone from t=0: peak in every 5 ms window is well above 0.025.
+        speech = (0.30 * np.sin(2.0 * math.pi * 440.0 * t + 0.3)).astype(np.float32)
+        raw = self._to_s16_bytes(speech)
+
+        out_bytes = sw.declick_leading_pcm(raw, sr=sr, max_skip_ms=70.0, fade_ms=15.0)
+        out = self._from_s16_bytes(out_bytes)
+
+        self.assertEqual(out.size, speech.size)
+        self.assertEqual(int.from_bytes(out_bytes[:2], "little", signed=True), 0)
+        fade_len = int(sr * 0.015)
+        self.assertLess(float(np.max(np.abs(out[: fade_len // 2]))), 0.20)
+        self.assertTrue(np.allclose(out[fade_len:], speech[fade_len:], atol=1e-3))
+
+    def test_declick_handles_empty_and_short_input(self) -> None:
+        self.assertEqual(sw.declick_leading_pcm(b""), b"")
+
+        sr = 24000
+        # 20 ms input (< max_skip_ms=70 ms) with 5 ms pop + 15 ms quiet valley
+        pop = np.full(int(sr * 0.005), 0.35, dtype=np.float32)
+        valley = np.full(int(sr * 0.015), 0.002, dtype=np.float32)
+        out_trimmed = sw.declick_leading_pcm(
+            self._to_s16_bytes(np.concatenate([pop, valley])),
+            sr=sr,
+            max_skip_ms=70.0,
+            fade_ms=15.0,
+        )
+        self.assertEqual(len(out_trimmed), len(valley) * 2)
+        self.assertEqual(int.from_bytes(out_trimmed[:2], "little", signed=True), 0)
+
+        # Very short 4 ms speech (< 1 window of 5 ms)
+        tiny = np.full(int(sr * 0.004), 0.30, dtype=np.float32)
+        out_tiny = sw.declick_leading_pcm(self._to_s16_bytes(tiny), sr=sr, max_skip_ms=70.0, fade_ms=15.0)
+        self.assertEqual(len(out_tiny), len(tiny) * 2)
+        self.assertEqual(int.from_bytes(out_tiny[:2], "little", signed=True), 0)
+
+    def test_apply_pcm_gain_s16(self) -> None:
+        self.assertEqual(sw.apply_pcm_gain_s16(b"", gain=1.10), b"")
+
+        samples = np.array([0.0, 0.20, -0.20, 0.90, -0.90], dtype=np.float32)
+        raw = self._to_s16_bytes(samples)
+        self.assertEqual(sw.apply_pcm_gain_s16(raw, gain=1.0), raw)
+
+        scaled = self._from_s16_bytes(sw.apply_pcm_gain_s16(raw, gain=1.50, peak_limit=0.95))
+        self.assertAlmostEqual(float(scaled[0]), 0.0, delta=1e-4)
+        self.assertAlmostEqual(float(scaled[1]), 0.30, delta=1e-3)
+        self.assertAlmostEqual(float(scaled[2]), -0.30, delta=1e-3)
+        self.assertAlmostEqual(float(scaled[3]), 0.95, delta=1e-3)
+        self.assertAlmostEqual(float(scaled[4]), -0.95, delta=1e-3)
+
+    def test_qwen_max_new_tokens(self) -> None:
+        self.assertEqual(sw.qwen_max_new_tokens(""), 80)
+        self.assertEqual(sw.qwen_max_new_tokens("在"), 80)
+        self.assertEqual(sw.qwen_max_new_tokens("  你好世界呀  "), 80)
+        self.assertEqual(sw.qwen_max_new_tokens("今天天气真不错呀一共十个字"), 130)
+        self.assertEqual(sw.qwen_max_new_tokens("字" * 60), 384)
+
+    def test_voice_list_contains(self) -> None:
+        self.assertTrue(sw.voice_list_contains({"voices": ["alice", "xiaoxiao"]}, "xiaoxiao"))
+        self.assertTrue(sw.voice_list_contains({"data": [{"id": "v1"}, {"name": "xiaoxiao"}]}, "xiaoxiao"))
+        self.assertTrue(sw.voice_list_contains([{"id": "xiaoxiao"}], "xiaoxiao"))
+        self.assertTrue(sw.voice_list_contains(["xiaoxiao"], "xiaoxiao"))
+        self.assertFalse(sw.voice_list_contains({"voices": ["alice"]}, "xiaoxiao"))
+        self.assertFalse(sw.voice_list_contains({"data": [{"name": "alice"}]}, "xiaoxiao"))
+        self.assertFalse(sw.voice_list_contains({}, "xiaoxiao"))
+
+    def test_build_qwen_register_payload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "xiaoxiao.txt").write_text("  你好，我是晓晓。 \n", encoding="utf-8")
+            spk_raw = b"\x01\x02\x03\x04spk"
+            rvq_raw = b"\x05\x06\x07\x08rvq"
+            (d / "xiaoxiao.spk").write_bytes(spk_raw)
+            (d / "xiaoxiao.rvq").write_bytes(rvq_raw)
+
+            payload = sw.build_qwen_register_payload("xiaoxiao", d)
+            self.assertEqual(payload["name"], "xiaoxiao")
+            self.assertEqual(payload["ref_text"], "你好，我是晓晓。")
+            self.assertEqual(base64.b64decode(payload["spk_b64"]), spk_raw)
+            self.assertEqual(base64.b64decode(payload["rvq_b64"]), rvq_raw)
+
+    def test_stream_qwen_pcm_declicks_carries_odd_bytes_and_invalidates_404(self) -> None:
+        sr = 24000
+        pop = np.full(int(sr * 0.050), 0.35, dtype=np.float32)
+        valley = np.full(int(sr * 0.015), 0.002, dtype=np.float32)
+        speech = np.full(int(sr * 0.120), 0.25, dtype=np.float32)
+        full_pcm = self._to_s16_bytes(np.concatenate([pop, valley, speech]))
+
+        # Split PCM with an odd boundary to exercise odd-byte carry across 4096-byte reads.
+        class _ChunkedResp:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = iter(chunks)
+
+            def read(self, _n: int = -1) -> bytes:
+                return next(self._chunks, b"")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        part1 = full_pcm[:4095]  # odd length
+        part2 = full_pcm[4095:8191]
+        part3 = full_pcm[8191:]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "xiaoxiao.txt").write_text("ref", encoding="utf-8")
+            (d / "xiaoxiao.spk").write_bytes(b"spk")
+            (d / "xiaoxiao.rvq").write_bytes(b"rvq")
+
+            calls: list[str] = []
+
+            def fake_urlopen(req, timeout=None):
+                url = req.full_url if hasattr(req, "full_url") else req
+                calls.append(url)
+                if url.endswith("/v1/audio/voices") and not hasattr(req, "data"):
+                    return _ChunkedResp([json.dumps({"voices": []}).encode("utf-8")])
+                if url.endswith("/v1/audio/voices"):
+                    return _ChunkedResp([b'{"ok":true}'])
+                return _ChunkedResp([part1, part2, part3])
+
+            with (
+                mock.patch.object(sw, "TTS_QWEN_URL", "http://127.0.0.1:18935"),
+                mock.patch.object(sw, "TTS_QWEN_VOICE", "xiaoxiao"),
+                mock.patch.object(sw, "TTS_QWEN_DIR", d),
+                mock.patch.object(sw, "TTS_QWEN_GAIN", 1.10),
+                mock.patch.object(sw.urllib.request, "urlopen", side_effect=fake_urlopen),
+            ):
+                sw._invalidate_qwen_voice("http://127.0.0.1:18935", "xiaoxiao")
+                chunks = list(sw.stream_qwen_pcm("测试一下", threading.Event()))
+                self.assertGreaterEqual(len(chunks), 2)
+                combined = b"".join(c for c, _, _ in chunks)
+                self.assertTrue(all(s == 24000 and src == "qwen" for _, s, src in chunks))
+                self.assertEqual(len(combined), (len(valley) + len(speech)) * 2)
+                self.assertEqual(int.from_bytes(combined[:2], "little", signed=True), 0)
+
+                # Voice should now be cached (no extra GET/POST /v1/audio/voices),
+                # and a 404 on /v1/audio/speech must clear the cache.
+                def fake_404(req, timeout=None):
+                    url = req.full_url if hasattr(req, "full_url") else req
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+
+                with mock.patch.object(sw.urllib.request, "urlopen", side_effect=fake_404):
+                    with self.assertRaises(urllib.error.HTTPError) as err_ctx:
+                        list(sw.stream_qwen_pcm("测试一下", threading.Event()))
+                    err_ctx.exception.close()
+                self.assertNotIn(("http://127.0.0.1:18935", "xiaoxiao"), sw._QWEN_REGISTERED_VOICES)
+
+    def test_load_ack_pcm_qwen_caches_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            fake_tts = types.SimpleNamespace(
+                sample_rate=44100,
+                num_speakers=1,
+                generate=lambda _txt, sid=0, speed=1.0: types.SimpleNamespace(samples=[0.1, -0.1]),
+            )
+            qwen_pcm = b"\x00\x10" * 800
+            with (
+                mock.patch.object(sw, "TTS_ENGINE", "qwen"),
+                mock.patch.object(sw, "TTS_QWEN_VOICE", "xiaoxiao"),
+                mock.patch.object(sw, "STATE_DIR", state_dir),
+                mock.patch.object(sw, "fetch_qwen_pcm", return_value=(qwen_pcm, 24000, "qwen")) as m_fetch,
+            ):
+                pcm, sr = sw.load_ack_pcm(fake_tts)
+                self.assertEqual((pcm, sr), (qwen_pcm, 24000))
+                self.assertEqual(m_fetch.call_count, 1)
+                cache_file = state_dir / "ack_zai_qwen_xiaoxiao_24k.pcm"
+                self.assertTrue(cache_file.exists())
+                # Second call hits disk cache without fetching.
+                pcm2, sr2 = sw.load_ack_pcm(fake_tts)
+                self.assertEqual((pcm2, sr2), (qwen_pcm, 24000))
+                self.assertEqual(m_fetch.call_count, 1)
+
+            # Fallback to local TTS when cache missing and fetch_qwen_pcm fails.
+            with tempfile.TemporaryDirectory() as tmp2:
+                with (
+                    mock.patch.object(sw, "TTS_ENGINE", "qwen"),
+                    mock.patch.object(sw, "TTS_QWEN_VOICE", "xiaoxiao"),
+                    mock.patch.object(sw, "STATE_DIR", Path(tmp2)),
+                    mock.patch.object(sw, "fetch_qwen_pcm", side_effect=RuntimeError("down")),
+                ):
+                    pcm_fb, sr_fb = sw.load_ack_pcm(fake_tts)
+                    self.assertEqual(sr_fb, 44100)
+                    self.assertTrue(len(pcm_fb) > 0)
+
+    def test_streaming_speaker_qwen_stream_and_fallback(self) -> None:
+        class _FakeStdin:
+            def __init__(self, sink: bytearray) -> None:
+                self._sink = sink
+                self.closed = False
+
+            def write(self, data: bytes) -> int:
+                self._sink.extend(data)
+                return len(data)
+
+            def flush(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeProc:
+            def __init__(self, sink: bytearray) -> None:
+                self.stdin = _FakeStdin(sink)
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            speak_dir = Path(tmp) / "speak"
+            speak_dir.mkdir()
+            fake_tts = types.SimpleNamespace(
+                sample_rate=44100,
+                num_speakers=1,
+                generate=lambda _txt, sid=0, speed=1.0: types.SimpleNamespace(samples=[0.2, -0.2, 0.2, -0.2]),
+            )
+            fake_events = types.SimpleNamespace(post=lambda *_a, **_kw: None)
+            written = bytearray()
+            rates: list[int] = []
+
+            def fake_popen(cmd, **_kw):
+                for arg in cmd:
+                    if arg.startswith("--rate="):
+                        rates.append(int(arg.split("=", 1)[1]))
+                return _FakeProc(written)
+
+            def fake_stream(clean, _stop_ev):
+                if clean == "第一句":
+                    yield b"\x01\x00\x02\x00", 24000, "qwen"
+                    yield b"\x03\x00\x04\x00", 24000, "qwen"
+                    return
+                raise RuntimeError("qwen unavailable")
+
+            with (
+                mock.patch.object(sw, "SPEAK_DIR", speak_dir),
+                mock.patch.object(sw, "TTS_ENGINE", "qwen"),
+                mock.patch.object(sw.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(sw, "stream_qwen_pcm", side_effect=fake_stream),
+            ):
+                speaker = sw.StreamingSpeaker(fake_tts, (b"", 44100), fake_events)
+                cq = sw.queue.Queue()
+                cq.put("第一句")
+                cq.put("第二句")
+                cq.put(None)
+                th = speaker.start_stream(cq)
+                th.join(timeout=5.0)
+                self.assertFalse(th.is_alive())
+                self.assertEqual(rates, [24000, 44100])
+                self.assertIn(b"\x01\x00\x02\x00\x03\x00\x04\x00", bytes(written))
 
 
 if __name__ == "__main__":
