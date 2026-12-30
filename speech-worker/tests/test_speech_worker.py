@@ -1612,9 +1612,9 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
         self.assertEqual(sw.strip_no_reply_token("keep [NO_REPLY] inside"), "keep [NO_REPLY] inside")
         self.assertEqual(sw.strip_no_reply_token("  plain text  "), "plain text")
 
-    def test_strip_spoken_tags_skips_thinking_and_strips_emotion_and_xml(self) -> None:
-        self.assertEqual(sw.strip_spoken_tags("[thinking] internal reasoning"), "")
-        self.assertEqual(sw.strip_spoken_tags("【THINKING】 思考中"), "")
+    def test_strip_spoken_tags_strips_emotion_including_thinking_and_xml(self) -> None:
+        self.assertEqual(sw.strip_spoken_tags("[thinking] final answer"), "final answer")
+        self.assertEqual(sw.strip_spoken_tags("【THINKING】 思考中"), "思考中")
         self.assertEqual(sw.strip_spoken_tags("[sad] Sorry about that."), "Sorry about that.")
         self.assertEqual(sw.strip_spoken_tags("Hello [excited] world!"), "Hello world!")
         self.assertEqual(sw.strip_spoken_tags("【happy】你好"), "你好")

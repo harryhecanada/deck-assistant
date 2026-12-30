@@ -52,6 +52,7 @@ pub struct ApprovalRequest {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessEvent {
     Delta(String),
+    SegmentBoundary,
     ToolCall { name: String, args: Value },
     ApprovalRequest(ApprovalRequest),
     ApprovalCancelled { request_id: String },
