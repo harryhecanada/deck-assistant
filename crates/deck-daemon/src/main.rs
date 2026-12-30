@@ -2,6 +2,7 @@ mod audio_loop;
 mod hardware;
 mod hs_services;
 mod ipc;
+mod plans;
 mod smarthome;
 mod state;
 mod tts_cache;

@@ -24,6 +24,7 @@ use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 
 use crate::hardware;
 use crate::hs_services::HsServicesClient;
+use crate::plans::{Plan, PlanStore};
 use crate::voice_feedback::VoiceFeedbackRuntime;
 
 const MAX_PENDING_APPROVALS: usize = 32;
@@ -135,6 +136,12 @@ pub enum WsMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         choice: Option<String>,
         resolved: usize,
+    },
+    PlanUpdated {
+        plan: Plan,
+    },
+    PlanCleared {
+        plan_id: String,
     },
 }
 
@@ -384,6 +391,7 @@ pub struct AppState {
     pub hs_services: Arc<HsServicesClient>,
     pub voice_feedback: Arc<VoiceFeedbackRuntime>,
     pub pending_approvals: RwLock<Vec<PendingApproval>>,
+    pub plans: Arc<PlanStore>,
 }
 
 impl AppState {
@@ -508,6 +516,7 @@ impl AppState {
             hs_services: Arc::new(HsServicesClient::from_env()),
             voice_feedback: crate::voice_feedback::new_shared_default(),
             pending_approvals: RwLock::new(Vec::new()),
+            plans: Arc::new(PlanStore::new()),
         })
     }
 
