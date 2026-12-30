@@ -131,6 +131,7 @@ pub enum HarnessKind {
     StdioCli,
     OpenAiCompat,
     HomeAssistant,
+    HermesGateway,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -146,6 +147,12 @@ pub struct HarnessConfig {
     pub system_prompt: Option<String>,
     pub fast_turn_timeout_ms: u64,
     pub background_delegation: bool,
+    #[serde(default)]
+    pub hermes_home: Option<String>,
+    #[serde(default)]
+    pub session_idle_secs: Option<u64>,
+    #[serde(default)]
+    pub adapter_options: BTreeMap<String, toml::Value>,
 }
 
 impl Default for HarnessConfig {
@@ -161,6 +168,9 @@ impl Default for HarnessConfig {
             system_prompt: None,
             fast_turn_timeout_ms: 2500,
             background_delegation: true,
+            hermes_home: None,
+            session_idle_secs: None,
+            adapter_options: BTreeMap::new(),
         }
     }
 }
@@ -267,5 +277,29 @@ mod tests {
 
         let off = AppConfig::from_toml_str("[wake]\nmode = \"disabled\"\n").unwrap();
         assert_eq!(off.wake.mode, WakeMode::Disabled);
+    }
+
+    #[test]
+    fn parses_hermes_gateway_and_adapter_options() {
+        let raw = r#"
+[harness]
+kind = "hermes_gateway"
+hermes_home = "/tmp/hermes"
+session_idle_secs = 600
+
+[harness.adapter_options]
+surface = "voice-live"
+"#;
+        let cfg = AppConfig::from_toml_str(raw).unwrap();
+        assert_eq!(cfg.harness.kind, HarnessKind::HermesGateway);
+        assert_eq!(cfg.harness.hermes_home.as_deref(), Some("/tmp/hermes"));
+        assert_eq!(cfg.harness.session_idle_secs, Some(600));
+        assert_eq!(
+            cfg.harness
+                .adapter_options
+                .get("surface")
+                .and_then(|v| v.as_str()),
+            Some("voice-live")
+        );
     }
 }
