@@ -1,0 +1,1771 @@
+#!/usr/bin/env python3
+"""Slim Python speech worker for deck-assistant.
+
+Owns only real-time audio capture, wake word detection (hybrid dualmic +
+two-tier sherpa KWS, plus sherpa/dualmic fallbacks), light ASR preprocessing,
+SenseVoice local ASR, barge-in, and streaming TTS playback (Matcha local or
+Rust-cached edge-tts PCM). All orchestration, fast-paths, LLM streaming, smart
+home control, display power, and UI events run through Rust `deck-assistantd`
+at `127.0.0.1:8930`.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import http.client
+import json
+import logging
+import math
+import os
+import queue
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator
+
+import numpy as np
+
+try:
+    import sherpa_onnx  # type: ignore
+except ImportError:  # pragma: no cover - allows stdlib unit tests without sherpa
+    sherpa_onnx = None
+
+try:
+    from scipy.signal import lfilter as _scipy_lfilter  # type: ignore
+except ImportError:
+    _scipy_lfilter = None
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+# ---------------------------------------------------------------- config
+STATE_DIR = Path.home() / ".local/state/huahua"
+SPEAK_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000")) / "huahua-speaking"
+
+log = logging.getLogger("speech_worker")
+
+API_BASE = os.environ.get("DECK_API_BASE", "http://127.0.0.1:8930").rstrip("/")
+DAEMON_WS_URL = os.environ.get(
+    "DECK_WS_URL",
+    API_BASE.replace("https://", "wss://").replace("http://", "ws://") + "/ws",
+)
+TTS_PCM_URL = f"{API_BASE}/api/tts/pcm"
+
+PIPEWIRE_SOURCE = os.environ.get("DECK_PIPEWIRE_SOURCE", "deck-farfield-mic")
+SAMPLE_RATE = 16000
+CHUNK_SAMPLES = 320  # 20 ms
+CHUNK_BYTES = CHUNK_SAMPLES * 2
+CHUNK_SECS = CHUNK_SAMPLES / SAMPLE_RATE
+
+MODELS_DIR = Path(os.environ.get("DECK_MODELS_DIR", "/usr/share/deck-assistant/models"))
+KWS_DIR = MODELS_DIR / "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
+KEYWORDS_FILE = MODELS_DIR / "keywords_huahua.txt"
+ASR_DIR = MODELS_DIR / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
+TTS_DIR = MODELS_DIR / "vits-icefall-zh-aishell3"
+MATCHA_DIR = Path.home() / ".local/share/deck-assistant/models/matcha-icefall-zh-baker"
+MATCHA_VOCODER = Path.home() / ".local/share/deck-assistant/models/vocos-22khz-univ.onnx"
+
+TTS_SID = int(os.environ.get("DECK_TTS_SID", "173"))
+TTS_ENGINE = os.environ.get("DECK_TTS_ENGINE", "local").strip().lower()
+TTS_EDGE_VOICE = os.environ.get("DECK_TTS_EDGE_VOICE", "zh-CN-XiaoxiaoNeural").strip()
+TTS_EDGE_SR = 24000
+TTS_EDGE_TIMEOUT = float(os.environ.get("DECK_TTS_EDGE_TIMEOUT", "5.0"))
+TTS_TARGET_PEAK = 0.85
+TTS_MAX_GAIN = 4.0
+
+WAKE_COOLDOWN_SECS = 1.2
+KWS_SCORE = 2.6
+KWS_THRESHOLD = 0.10
+
+WAKE_ENGINE = os.environ.get("DECK_WAKE_ENGINE", "hybrid").strip().lower()
+DUALMIC_PYTHON = os.environ.get(
+    "DECK_WAKE_PYTHON", str(Path.home() / ".local/share/deck-assistant/wake-venv/bin/python")
+)
+DUALMIC_BIN = os.environ.get("DECK_WAKE_BIN", str(Path.home() / ".local/bin/deck-wake-dualmic"))
+DUALMIC_MODEL = os.environ.get(
+    "DECK_WAKE_MODEL", str(Path.home() / ".local/share/deck-assistant/models/wake_dualmic.onnx")
+)
+DUALMIC_SOURCE = os.environ.get(
+    "DECK_WAKE_SOURCE", "alsa_input.pci-0000_04_00.5-platform-acp5x_mach.0.HiFi__Mic__source"
+)
+DUALMIC_THRESHOLD = os.environ.get("DECK_WAKE_THRESHOLD", "0.06")
+DUALMIC_PATIENCE = os.environ.get("DECK_WAKE_PATIENCE", "1")
+DUALMIC_COOLDOWN_MS = os.environ.get("DECK_WAKE_COOLDOWN_MS", "400")
+DUALMIC_MIN_RMS = os.environ.get("DECK_WAKE_MIN_RMS", "0.002")
+DUALMIC_BIAS_PROB = float(os.environ.get("DECK_WAKE_BIAS_PROB", "0.25"))
+DUALMIC_AUTO_TRIGGER_PROB = float(os.environ.get("DECK_WAKE_AUTO_TRIGGER_PROB", "0.0"))
+KWS_LOOSE_SCORE = float(os.environ.get("DECK_WAKE_KWS_LOOSE_SCORE", "3.2"))
+KWS_LOOSE_THRESHOLD = float(os.environ.get("DECK_WAKE_KWS_LOOSE_THRESHOLD", "0.03"))
+
+HYBRID_RING_SECS = 3.0
+HYBRID_CHECK_SECS = 1.6
+HYBRID_TRAIL_SILENCE_SAMPLES = 6400  # 0.4 s
+HYBRID_RECHECK_DELAY_SECS = 0.16
+HYBRID_MISS_LOG_MIN_INTERVAL = 2.0
+_DUALMIC_PROB_RE = re.compile(r"\bprob=([0-9]+(?:\.[0-9]+)?)")
+
+ACK_TEXT = "在"
+ACK_GUARD_SECS = 0.35
+SPEECH_RMS_THRESHOLD = 0.005
+BARGE_IN_RMS = 0.032
+BARGE_IN_CHUNKS = 8  # 160 ms sustained speech
+ONSET_TIMEOUT_SECS = 6.5
+SILENCE_HANGOVER_SECS = 0.48
+MAX_UTTERANCE_SECS = 12.0
+MIN_SPEECH_SECS = 0.12
+PRE_ROLL_CHUNKS = 15  # 300 ms
+
+ASR_PREPROCESS = _env_bool("DECK_ASR_PREPROCESS", True)
+ASR_HPF_HZ = 80.0
+ASR_TARGET_RMS = 0.05
+ASR_FLOOR_RMS = 0.004
+ASR_MAX_GAIN = 10.0
+ASR_PEAK_LIMIT = 0.85
+ASR_PAD_MS = 200.0
+
+PUNCT_ONLY = re.compile(r"^[\s\W_]*$", re.UNICODE)
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+# ---------------------------------------------------------------- pure helpers
+def select_hybrid_tier(
+    prob: float,
+    bias_prob: float = DUALMIC_BIAS_PROB,
+    auto_trigger_prob: float = DUALMIC_AUTO_TRIGGER_PROB,
+    has_loose: bool = True,
+) -> str:
+    """Route a dualmic wake candidate into 'auto', 'loose', or 'strict' tier."""
+    if auto_trigger_prob > 0.0 and prob >= auto_trigger_prob:
+        return "auto"
+    if has_loose and bias_prob > 0.0 and prob >= bias_prob:
+        return "loose"
+    return "strict"
+
+
+def parse_dualmic_prob(evt: str) -> float:
+    m = _DUALMIC_PROB_RE.search(evt)
+    return float(m.group(1)) if m else 0.0
+
+
+def iter_sse_events(lines: Iterable[bytes | str]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Parse SSE lines into (event_name, json_payload) pairs."""
+    event_name = "message"
+    data_lines: list[str] = []
+    for raw in lines:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else raw
+        line = line.rstrip("\r\n")
+        if not line:
+            if data_lines:
+                raw_data = "\n".join(data_lines)
+                data_lines.clear()
+                ev = event_name
+                event_name = "message"
+                try:
+                    payload = json.loads(raw_data)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(payload, dict):
+                    yield ev, payload
+                else:
+                    yield ev, {"data": payload}
+            else:
+                event_name = "message"
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            event_name = line[6:].strip() or "message"
+        elif line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+    if data_lines:
+        raw_data = "\n".join(data_lines)
+        try:
+            payload = json.loads(raw_data)
+            yield event_name, payload if isinstance(payload, dict) else {"data": payload}
+        except json.JSONDecodeError:
+            pass
+
+
+def _highpass_1pole(x: np.ndarray, sr: int, cutoff_hz: float) -> np.ndarray:
+    """Apply causal 1-pole HPF y[n] = a * (y[n-1] + x[n] - x[n-1])."""
+    n = int(x.size)
+    if n == 0 or cutoff_hz <= 0.0:
+        return x
+    alpha = math.exp(-2.0 * math.pi * cutoff_hz / float(sr))
+    if n == 1:
+        return (x * np.float32(alpha)).astype(np.float32)
+    if _scipy_lfilter is not None:
+        return _scipy_lfilter([alpha, -alpha], [1.0, -alpha], x).astype(np.float32)
+    # Zero-padded rfft implements the exact causal IIR transfer function in numpy.
+    tail = min(max(512, int(round(sr * 0.05))), 2048)
+    n_fft = 1 << (n + tail - 1).bit_length()
+    w = 2.0 * np.pi * np.fft.rfftfreq(n_fft)
+    z_inv = np.exp(-1j * w)
+    h = alpha * (1.0 - z_inv) / (1.0 - alpha * z_inv)
+    y = np.fft.irfft(np.fft.rfft(x.astype(np.float64), n=n_fft) * h, n=n_fft)[:n]
+    return y.astype(np.float32)
+
+
+def preprocess_for_asr(
+    audio_16k: np.ndarray,
+    sr: int = SAMPLE_RATE,
+    *,
+    hp_hz: float = ASR_HPF_HZ,
+    target_rms: float = ASR_TARGET_RMS,
+    floor_rms: float = ASR_FLOOR_RMS,
+    max_gain: float = ASR_MAX_GAIN,
+    peak_limit: float = ASR_PEAK_LIMIT,
+    pad_ms: float = ASR_PAD_MS,
+) -> np.ndarray:
+    """DC removal, 80 Hz 1-pole HPF, silence-safe RMS norm, peak clamp, and padding."""
+    x = np.ascontiguousarray(np.asarray(audio_16k, dtype=np.float32).reshape(-1))
+    if x.size == 0:
+        return x
+    dc = np.float32(np.mean(x, dtype=np.float64))
+    x = x - dc
+    x = _highpass_1pole(x, sr, hp_hz)
+    rms = float(np.sqrt(np.mean(x * x, dtype=np.float64)))
+    if rms >= floor_rms:
+        gain = min(target_rms / rms, max_gain)
+        peak = float(np.max(np.abs(x)))
+        if peak > 0.0 and peak * gain > peak_limit:
+            gain = peak_limit / peak
+        x = (x * np.float32(gain)).astype(np.float32)
+    pad = int(round(pad_ms * 0.001 * sr))
+    if pad > 0:
+        x = np.pad(x, (pad, pad), mode="constant", constant_values=0.0)
+    return np.ascontiguousarray(x, dtype=np.float32)
+
+
+def normalize_pcm_s16(
+    samples_f32: np.ndarray,
+    target_peak: float = TTS_TARGET_PEAK,
+    max_gain: float = TTS_MAX_GAIN,
+) -> bytes:
+    """Peak-normalize float32 samples safely to target_peak without amplifying silence."""
+    arr = np.asarray(samples_f32, dtype=np.float32)
+    if arr.size == 0:
+        return b""
+    peak = float(np.max(np.abs(arr)))
+    if peak < 1e-4:
+        return np.zeros(arr.size, dtype=np.int16).tobytes()
+    gain = min(target_peak / peak, max_gain)
+    return (np.clip(arr * gain, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+
+
+# ---------------------------------------------------------------- daemon IPC
+class DaemonEventPoster:
+    """Non-blocking FIFO poster for POST /api/voice/event on deck-assistantd."""
+
+    def __init__(self, base_url: str = API_BASE) -> None:
+        self._url = f"{base_url.rstrip('/')}/api/voice/event"
+        self._q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=128)
+        self._thread = threading.Thread(target=self._loop, name="daemon-events", daemon=True)
+        self._thread.start()
+
+    def post(self, event: str, **fields: Any) -> None:
+        payload = {"event": event, **{k: v for k, v in fields.items() if v is not None}}
+        try:
+            self._q.put_nowait(payload)
+        except queue.Full:
+            log.warning("[ipc] event queue full; dropping %s", event)
+
+    def close(self, timeout: float = 1.0) -> None:
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=timeout)
+
+    def _loop(self) -> None:
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            try:
+                body = json.dumps(item, ensure_ascii=False).encode("utf-8")
+                req = urllib.request.Request(
+                    self._url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=1.0) as resp:
+                    resp.read()
+            except Exception as exc:
+                log.debug("[ipc] event %s post failed: %s", item.get("event"), exc)
+
+
+class ExternalStateWsWatcher:
+    """Minimal stdlib RFC6455 client watching ws://127.0.0.1:8930/ws for external wakes."""
+
+    def __init__(self, ws_url: str, on_external_listen: Callable[[], None]) -> None:
+        self._ws_url = ws_url
+        self._on_external_listen = on_external_listen
+        self._stop_ev = threading.Event()
+        self._in_turn = False
+        self._ignore_until = 0.0
+        self._sock: socket.socket | None = None
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._loop, name="daemon-ws", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        with self._lock:
+            sock = self._sock
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+
+    def set_in_turn(self, active: bool, suppress_after_secs: float = 1.2) -> None:
+        with self._lock:
+            self._in_turn = active
+            self._ignore_until = time.monotonic() + suppress_after_secs
+
+    def _should_ignore_external(self) -> bool:
+        with self._lock:
+            return self._in_turn or time.monotonic() < self._ignore_until
+
+    @staticmethod
+    def _recv_exact(sock: socket.socket, n: int) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    @staticmethod
+    def _send_frame(sock: socket.socket, opcode: int, payload: bytes = b"") -> None:
+        mask = os.urandom(4)
+        length = len(payload)
+        if length < 126:
+            hdr = struct.pack("!BB", 0x80 | opcode, 0x80 | length)
+        elif length < 65536:
+            hdr = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, length)
+        else:
+            hdr = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, length)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        sock.sendall(hdr + mask + masked)
+
+    def _connect(self) -> tuple[socket.socket, bytes]:
+        parsed = urllib.parse.urlparse(self._ws_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        path = parsed.path or "/ws"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        sock = socket.create_connection((host, port), timeout=5.0)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expect = base64.b64encode(
+            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        sock.sendall(req.encode("ascii"))
+        buf = bytearray()
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                sock.close()
+                raise ConnectionError("EOF during websocket handshake")
+            buf.extend(chunk)
+            if len(buf) > 16384:
+                sock.close()
+                raise ConnectionError("websocket handshake header too large")
+        sep = buf.index(b"\r\n\r\n")
+        head = buf[:sep].decode("latin1")
+        extra = bytes(buf[sep + 4 :])
+        if " 101 " not in head.splitlines()[0]:
+            sock.close()
+            raise ConnectionError(f"websocket upgrade rejected: {head.splitlines()[0]}")
+        if expect.lower() not in head.lower():
+            sock.close()
+            raise ConnectionError("websocket Sec-WebSocket-Accept mismatch")
+        sock.settimeout(None)
+        return sock, extra
+
+    def _loop(self) -> None:
+        backoff = 1.0
+        while not self._stop_ev.is_set():
+            sock: socket.socket | None = None
+            try:
+                sock, extra = self._connect()
+                with self._lock:
+                    self._sock = sock
+                backoff = 1.0
+                prev_state = "idle"
+                pending_bytes = bytearray(extra)
+
+                def read_n(n: int) -> bytes | None:
+                    while len(pending_bytes) < n:
+                        chunk = sock.recv(max(4096, n - len(pending_bytes)))
+                        if not chunk:
+                            return None
+                        pending_bytes.extend(chunk)
+                    out = bytes(pending_bytes[:n])
+                    del pending_bytes[:n]
+                    return out
+
+                frag_buf = bytearray()
+                while not self._stop_ev.is_set():
+                    hdr = read_n(2)
+                    if not hdr:
+                        break
+                    fin = bool(hdr[0] & 0x80)
+                    opcode = hdr[0] & 0x0F
+                    masked = bool(hdr[1] & 0x80)
+                    length = hdr[1] & 0x7F
+                    if length == 126:
+                        ext = read_n(2)
+                        if not ext:
+                            break
+                        length = struct.unpack("!H", ext)[0]
+                    elif length == 127:
+                        ext = read_n(8)
+                        if not ext:
+                            break
+                        length = struct.unpack("!Q", ext)[0]
+                    if length > 4 * 1024 * 1024:
+                        break
+                    mask_key = read_n(4) if masked else b""
+                    if masked and not mask_key:
+                        break
+                    payload = read_n(length) if length > 0 else b""
+                    if payload is None:
+                        break
+                    if masked:
+                        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+                    if opcode == 0x8:  # close
+                        break
+                    if opcode == 0x9:  # ping
+                        self._send_frame(sock, 0xA, payload)
+                        continue
+                    if opcode == 0xA:  # pong
+                        continue
+                    if opcode in (0x1, 0x0):
+                        frag_buf.extend(payload)
+                        if not fin:
+                            continue
+                        raw_msg = bytes(frag_buf)
+                        frag_buf.clear()
+                        try:
+                            msg = json.loads(raw_msg.decode("utf-8", "replace"))
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(msg, dict):
+                            continue
+                        mtype = msg.get("type")
+                        new_state: str | None = None
+                        if mtype == "snapshot" and isinstance(msg.get("snapshot"), dict):
+                            new_state = str(msg["snapshot"].get("assistant_state", "")).lower()
+                        elif mtype == "audio_tick":
+                            new_state = str(msg.get("assistant_state", "")).lower()
+                        if new_state:
+                            if new_state == "listening" and prev_state == "idle":
+                                if not self._should_ignore_external():
+                                    self._on_external_listen()
+                            prev_state = new_state
+            except Exception as exc:
+                if not self._stop_ev.is_set():
+                    log.debug("[ws] disconnected (%s); retrying in %.1fs", exc, backoff)
+            finally:
+                with self._lock:
+                    if self._sock is sock:
+                        self._sock = None
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+            if not self._stop_ev.is_set():
+                time.sleep(backoff)
+                backoff = min(5.0, backoff * 1.5)
+
+
+class TurnStreamCancel:
+    """Thread-safe canceller for an active HTTP SSE /api/voice/turn request."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._conn: http.client.HTTPConnection | None = None
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def attach(self, conn: http.client.HTTPConnection) -> bool:
+        with self._lock:
+            if self._cancelled:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return False
+            self._conn = conn
+            return True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._conn = None
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            conn = self._conn
+            self._conn = None
+        if conn is not None:
+            sock = conn.sock
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def stream_daemon_turn(
+    prompt: str,
+    clause_q: queue.Queue[str | None],
+    cancel: TurnStreamCancel,
+    source: str = "voice",
+) -> tuple[str, float | None, str | None]:
+    """Stream POST /api/voice/turn SSE events and push clauses straight into TTS."""
+    parsed = urllib.parse.urlparse(API_BASE)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(host, port, timeout=60.0)
+    if not cancel.attach(conn):
+        return "", None, None
+
+    body = json.dumps(
+        {"text": prompt, "source": source, "speak_via_daemon": False},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    first_tok_ts: float | None = None
+    deltas: list[str] = []
+    clauses_seen: list[str] = []
+    try:
+        conn.request(
+            "POST",
+            "/api/voice/turn",
+            body=body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            },
+        )
+        resp = conn.getresponse()
+        if resp.status >= 400:
+            err_body = resp.read().decode("utf-8", "replace")[:200]
+            return "", first_tok_ts, f"HTTP {resp.status}: {err_body}"
+        for ev, payload in iter_sse_events(resp):
+            if cancel.cancelled:
+                break
+            if ev == "delta":
+                delta = str(payload.get("delta") or "")
+                if delta:
+                    if first_tok_ts is None:
+                        first_tok_ts = time.monotonic()
+                    deltas.append(delta)
+            elif ev == "clause":
+                clause = str(payload.get("clause") or "").strip()
+                if clause:
+                    if first_tok_ts is None:
+                        first_tok_ts = time.monotonic()
+                    clauses_seen.append(clause)
+                    clause_q.put(clause)
+            elif ev == "error":
+                return "", first_tok_ts, str(payload.get("error") or "daemon turn error")
+            elif ev == "done":
+                reply = str(payload.get("reply") or "").strip()
+                if not reply:
+                    reply = ("".join(deltas) or "".join(clauses_seen)).strip()
+                if not clauses_seen and reply:
+                    clause_q.put(reply)
+                return reply, first_tok_ts, None
+    except Exception as exc:
+        if cancel.cancelled:
+            return "", first_tok_ts, None
+        return "", first_tok_ts, str(exc)
+    finally:
+        cancel.clear()
+        try:
+            conn.close()
+        except Exception:
+            pass
+    reply = ("".join(deltas) or "".join(clauses_seen)).strip()
+    return reply, first_tok_ts, None
+
+
+# ---------------------------------------------------------------- model builders
+def build_kws():
+    assert sherpa_onnx is not None
+    pick = lambda pat, alt: next(KWS_DIR.glob(pat), None) or next(KWS_DIR.glob(alt))
+    log.info("[init] loading strict KWS %s", KWS_DIR.name)
+    return sherpa_onnx.KeywordSpotter(
+        tokens=str(KWS_DIR / "tokens.txt"),
+        encoder=str(pick("encoder-epoch-99-*.int8.onnx", "encoder-*.onnx")),
+        decoder=str(pick("decoder-epoch-99-*.int8.onnx", "decoder-*.onnx")),
+        joiner=str(pick("joiner-epoch-99-*.int8.onnx", "joiner-*.onnx")),
+        num_threads=2,
+        max_active_paths=8,
+        keywords_file=str(KEYWORDS_FILE),
+        keywords_score=KWS_SCORE,
+        keywords_threshold=KWS_THRESHOLD,
+        provider="cpu",
+    )
+
+
+def build_kws_loose():
+    """Build looser second-tier KWS reusing KEYWORDS_FILE tokens/sandhi list."""
+    assert sherpa_onnx is not None
+    pick = lambda pat, alt: next(KWS_DIR.glob(pat), None) or next(KWS_DIR.glob(alt))
+    out_lines: list[str] = []
+    for raw in KEYWORDS_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        rewritten = []
+        for tok in line.split():
+            if tok.startswith(":"):
+                rewritten.append(f":{KWS_LOOSE_SCORE:.2f}")
+            elif tok.startswith("#"):
+                rewritten.append(f"#{KWS_LOOSE_THRESHOLD:.2f}")
+            else:
+                rewritten.append(tok)
+        out_lines.append(" ".join(rewritten))
+    loose_path = Path(tempfile.gettempdir()) / "keywords_huahua_loose.txt"
+    loose_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    log.info(
+        "[init] loading loose KWS tier (score=%.2f, thr=%.2f)",
+        KWS_LOOSE_SCORE,
+        KWS_LOOSE_THRESHOLD,
+    )
+    return sherpa_onnx.KeywordSpotter(
+        tokens=str(KWS_DIR / "tokens.txt"),
+        encoder=str(pick("encoder-epoch-99-*.int8.onnx", "encoder-*.onnx")),
+        decoder=str(pick("decoder-epoch-99-*.int8.onnx", "decoder-*.onnx")),
+        joiner=str(pick("joiner-epoch-99-*.int8.onnx", "joiner-*.onnx")),
+        num_threads=2,
+        max_active_paths=8,
+        keywords_file=str(loose_path),
+        keywords_score=KWS_LOOSE_SCORE,
+        keywords_threshold=KWS_LOOSE_THRESHOLD,
+        provider="cpu",
+    )
+
+
+def build_asr():
+    assert sherpa_onnx is not None
+    log.info("[init] loading SenseVoice ASR %s", ASR_DIR.name)
+    return sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=str(ASR_DIR / "model.int8.onnx"),
+        tokens=str(ASR_DIR / "tokens.txt"),
+        num_threads=2,
+        language="zh",
+        use_itn=True,
+        provider="cpu",
+    )
+
+
+def _local_tts_params(tts) -> tuple[int, float]:
+    if tts.sample_rate == 22050 or getattr(tts, "num_speakers", 1) == 1:
+        return 0, 1.0
+    return TTS_SID, 1.08
+
+
+def build_tts():
+    assert sherpa_onnx is not None
+    acoustic = MATCHA_DIR / "model-steps-3.onnx"
+    if acoustic.exists() and MATCHA_VOCODER.exists():
+        log.info("[init] loading local TTS %s + %s", MATCHA_DIR.name, MATCHA_VOCODER.name)
+        fsts = [
+            str(MATCHA_DIR / name)
+            for name in ("phone.fst", "date.fst", "number.fst")
+            if (MATCHA_DIR / name).exists()
+        ]
+        cfg = sherpa_onnx.OfflineTtsConfig(
+            model=sherpa_onnx.OfflineTtsModelConfig(
+                matcha=sherpa_onnx.OfflineTtsMatchaModelConfig(
+                    acoustic_model=str(acoustic),
+                    vocoder=str(MATCHA_VOCODER),
+                    lexicon=str(MATCHA_DIR / "lexicon.txt"),
+                    tokens=str(MATCHA_DIR / "tokens.txt"),
+                    dict_dir=str(MATCHA_DIR / "dict"),
+                ),
+                provider="cpu",
+                num_threads=4,
+            ),
+            rule_fsts=",".join(fsts),
+            max_num_sentences=1,
+        )
+        tts = sherpa_onnx.OfflineTts(cfg)
+        log.info("[init] local TTS ready (matcha, sr=%d)", tts.sample_rate)
+        return tts
+
+    log.info("[init] Matcha not found; loading fallback local TTS %s", TTS_DIR.name)
+    cfg = sherpa_onnx.OfflineTtsConfig(
+        model=sherpa_onnx.OfflineTtsModelConfig(
+            vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                model=str(TTS_DIR / "model.onnx"),
+                lexicon=str(TTS_DIR / "lexicon.txt"),
+                tokens=str(TTS_DIR / "tokens.txt"),
+            ),
+            provider="cpu",
+            num_threads=4,
+        ),
+        max_num_sentences=1,
+    )
+    return sherpa_onnx.OfflineTts(cfg)
+
+
+def cache_ack_local(tts) -> tuple[bytes, int]:
+    sid, speed = _local_tts_params(tts)
+    a = tts.generate(ACK_TEXT, sid=sid, speed=speed)
+    return normalize_pcm_s16(np.array(a.samples, dtype=np.float32)), tts.sample_rate
+
+
+def fetch_edge_pcm(text: str, timeout: float = TTS_EDGE_TIMEOUT) -> tuple[bytes, int, str]:
+    url = f"{TTS_PCM_URL}?voice={urllib.parse.quote(TTS_EDGE_VOICE)}&text={urllib.parse.quote(text)}"
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        pcm = r.read()
+        sr = int(r.headers.get("X-TTS-Sample-Rate") or r.headers.get("X-Sample-Rate") or TTS_EDGE_SR)
+        cache_state = r.headers.get("X-TTS-Cache") or r.headers.get("X-Cache") or "?"
+    if not pcm or len(pcm) % 2 != 0:
+        raise RuntimeError(f"invalid edge PCM length={len(pcm)}")
+    return pcm, sr, f"edge:{cache_state}"
+
+
+def load_ack_pcm(tts) -> tuple[bytes, int]:
+    if TTS_ENGINE == "edge":
+        pcm_path = STATE_DIR / "ack_zai_xiaoxiao_24k.pcm"
+        if pcm_path.exists() and pcm_path.stat().st_size > 1000:
+            log.info("[init] ack loaded from local edge cache (%d bytes, %d Hz)", pcm_path.stat().st_size, TTS_EDGE_SR)
+            return pcm_path.read_bytes(), TTS_EDGE_SR
+        try:
+            pcm, sr, _ = fetch_edge_pcm(ACK_TEXT, timeout=8.0)
+            tmp = pcm_path.with_suffix(".pcm.part")
+            tmp.write_bytes(pcm)
+            tmp.replace(pcm_path)
+            log.info("[init] ack fetched from Rust /api/tts/pcm (%d bytes, %d Hz)", len(pcm), sr)
+            return pcm, sr
+        except Exception as exc:
+            log.warning("[init] ack edge-tts fetch failed (%s); using local TTS", exc)
+    pcm, sr = cache_ack_local(tts)
+    log.info("[init] ack synthesized locally (%d bytes, %d Hz)", len(pcm), sr)
+    return pcm, sr
+
+
+def _pacat_cmd(sr: int) -> list[str]:
+    return [
+        "pacat",
+        "--playback",
+        "--raw",
+        "--format=s16le",
+        f"--rate={sr}",
+        "--channels=1",
+        "--latency-msec=150",
+    ]
+
+
+# ---------------------------------------------------------------- streaming TTS
+class StreamingSpeaker:
+    """Streams clauses via local Matcha (22.05 kHz) or Rust edge-tts (24 kHz) into pacat."""
+
+    def __init__(self, tts, ack_pcm: tuple[bytes, int], events: DaemonEventPoster) -> None:
+        self.tts = tts
+        self.sr = tts.sample_rate
+        self.ack_pcm, self.ack_sr = ack_pcm
+        self._events = events
+        self.proc: subprocess.Popen | None = None
+        self.stop_ev = threading.Event()
+        self.speaking_ev = threading.Event()
+        self.ack_ev = threading.Event()
+        self.first_audio_ts: float | None = None
+        self.done_ts: float | None = None
+        self._lock = threading.Lock()
+        self._flag = SPEAK_DIR / f"sidecar-{os.getpid()}"
+
+    def _open_pacat(self, sr: int) -> subprocess.Popen | None:
+        with self._lock:
+            if self.stop_ev.is_set():
+                return None
+            p = subprocess.Popen(_pacat_cmd(sr), stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.proc = p
+            return p
+
+    def _close_pacat(self, p: subprocess.Popen | None, drain: bool) -> None:
+        if p is None:
+            return
+        try:
+            if p.stdin and not p.stdin.closed:
+                p.stdin.close()
+        except Exception:
+            pass
+        if drain and not self.stop_ev.is_set():
+            try:
+                p.wait(timeout=45)
+            except Exception:
+                pass
+        with self._lock:
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            if self.proc is p:
+                self.proc = None
+
+    def _synth_clause(self, clean: str) -> tuple[bytes, int, str]:
+        if TTS_ENGINE == "edge":
+            try:
+                return fetch_edge_pcm(clean)
+            except Exception as exc:
+                log.warning("[tts] edge fallback -> local: %s", exc)
+        sid, speed = _local_tts_params(self.tts)
+        audio = self.tts.generate(clean, sid=sid, speed=speed)
+        if not audio.samples:
+            return b"", self.sr, "local:empty"
+        return normalize_pcm_s16(np.array(audio.samples, dtype=np.float32)), self.sr, (
+            "matcha" if self.sr == 22050 else "local"
+        )
+
+    def play_ack_async(self) -> None:
+        def _run() -> None:
+            pcm, sr = self.ack_pcm, self.ack_sr
+            if not pcm:
+                pcm, sr = cache_ack_local(self.tts)
+            self.ack_ev.set()
+            self._events.post("speak_start", text=ACK_TEXT, source="ack")
+            p = subprocess.Popen(_pacat_cmd(sr), stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                assert p.stdin is not None
+                p.stdin.write(pcm)
+                p.stdin.close()
+                p.wait(timeout=3)
+            except Exception:
+                p.kill()
+            time.sleep(ACK_GUARD_SECS)
+            self.ack_ev.clear()
+            self._events.post("speak_end", text=ACK_TEXT, source="ack")
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def stop(self) -> None:
+        self.stop_ev.set()
+        with self._lock:
+            if self.proc and self.proc.poll() is None:
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+        self._flag.unlink(missing_ok=True)
+        self.speaking_ev.clear()
+
+    def start_stream(self, clause_q: queue.Queue[str | None]) -> threading.Thread:
+        self.stop_ev.clear()
+        self.first_audio_ts = None
+        self.done_ts = None
+        audio_q: queue.Queue[tuple[bytes, int, str, float, str] | None] = queue.Queue(maxsize=2)
+
+        def _put_audio(item: tuple[bytes, int, str, float, str] | None) -> bool:
+            while not self.stop_ev.is_set():
+                try:
+                    audio_q.put(item, timeout=0.1)
+                    return True
+                except queue.Full:
+                    continue
+            return False
+
+        def _prefetch() -> None:
+            try:
+                while not self.stop_ev.is_set():
+                    try:
+                        clause = clause_q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if clause is None or self.stop_ev.is_set():
+                        break
+                    clean = re.sub(r"\s+", " ", re.sub(r"[「」*#`]+", "", clause)).strip()
+                    if not clean:
+                        continue
+                    t0 = time.monotonic()
+                    pcm, sr, src = self._synth_clause(clean)
+                    synth_ms = (time.monotonic() - t0) * 1000.0
+                    if self.stop_ev.is_set() or not pcm:
+                        continue
+                    if not _put_audio((pcm, sr, clean, synth_ms, src)):
+                        break
+            finally:
+                _put_audio(None)
+
+        def _worker() -> None:
+            self.speaking_ev.set()
+            self._flag.write_text("1")
+            self._events.post("speak_start", text="", source="tts")
+            threading.Thread(target=_prefetch, daemon=True).start()
+            p: subprocess.Popen | None = None
+            p_sr: int | None = None
+            try:
+                while not self.stop_ev.is_set():
+                    try:
+                        item = audio_q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if item is None or self.stop_ev.is_set():
+                        break
+                    pcm, sr, clean, synth_ms, src = item
+                    if p is None or p_sr != sr or p.poll() is not None:
+                        self._close_pacat(p, drain=True)
+                        p = self._open_pacat(sr)
+                        p_sr = sr
+                        if p is None:
+                            break
+                    if self.first_audio_ts is None:
+                        self.first_audio_ts = time.monotonic()
+                        log.info(
+                            "[tts] first audio src=%s sr=%d synth=%.0fms clause=%r",
+                            src,
+                            sr,
+                            synth_ms,
+                            clean,
+                        )
+                    assert p.stdin is not None
+                    p.stdin.write(pcm)
+                    p.stdin.flush()
+                self._close_pacat(p, drain=True)
+                p = None
+            except Exception as exc:
+                if not self.stop_ev.is_set():
+                    log.warning("[tts] playback error: %s", exc)
+            finally:
+                self._close_pacat(p, drain=False)
+                self._flag.unlink(missing_ok=True)
+                self.done_ts = time.monotonic()
+                self.speaking_ev.clear()
+                self._events.post("speak_end", text="", source="tts")
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        return th
+
+
+# ---------------------------------------------------------------- audio capture & wake
+class Mic:
+    def __init__(self) -> None:
+        self.proc: subprocess.Popen | None = None
+
+    def open(self) -> None:
+        cmd = [
+            "pw-record",
+            "--target",
+            PIPEWIRE_SOURCE,
+            "--raw",
+            "--format",
+            "s16",
+            "--rate",
+            str(SAMPLE_RATE),
+            "--channels",
+            "1",
+            "-",
+        ]
+        log.info("[mic] capture: %s", " ".join(cmd))
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def close(self) -> None:
+        if self.proc:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=2)
+            except Exception:
+                self.proc.kill()
+            self.proc = None
+
+    def read(self) -> np.ndarray | None:
+        assert self.proc is not None and self.proc.stdout is not None
+        buf = bytearray()
+        while len(buf) < CHUNK_BYTES:
+            part = self.proc.stdout.read(CHUNK_BYTES - len(buf))
+            if not part:
+                return None
+            buf.extend(part)
+        return np.frombuffer(bytes(buf), dtype=np.int16).astype(np.float32) / 32768.0
+
+
+class StereoRingBuffer:
+    """Fixed-size 16 kHz stereo float32 ring buffer with per-read DC removal."""
+
+    def __init__(self, max_samples: int) -> None:
+        self._buf = np.zeros((max(1, int(max_samples)), 2), dtype=np.float32)
+        self._max = self._buf.shape[0]
+        self._pos = 0
+        self._filled = 0
+        self._lock = threading.Lock()
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buf.fill(0.0)
+            self._pos = 0
+            self._filled = 0
+
+    def append(self, stereo: np.ndarray) -> None:
+        arr = np.asarray(stereo, dtype=np.float32).reshape(-1, 2)
+        n = int(arr.shape[0])
+        if n == 0:
+            return
+        with self._lock:
+            if n >= self._max:
+                self._buf[:] = arr[-self._max :]
+                self._pos = 0
+                self._filled = self._max
+                return
+            end = self._pos + n
+            if end <= self._max:
+                self._buf[self._pos : end] = arr
+            else:
+                first = self._max - self._pos
+                self._buf[self._pos :] = arr[:first]
+                self._buf[: end - self._max] = arr[first:]
+            self._pos = end % self._max
+            self._filled = min(self._max, self._filled + n)
+
+    def snapshot(self, max_samples: int | None = None) -> np.ndarray:
+        with self._lock:
+            if self._filled == 0:
+                return np.zeros((0, 2), dtype=np.float32)
+            if self._filled < self._max:
+                data = self._buf[: self._filled].copy()
+            else:
+                data = np.concatenate([self._buf[self._pos :], self._buf[: self._pos]], axis=0)
+        if max_samples is not None and data.shape[0] > max_samples:
+            data = data[-max_samples:]
+        if data.shape[0]:
+            data = data - data.mean(axis=0, keepdims=True, dtype=np.float64).astype(np.float32)
+        return data
+
+
+class RawStereoCaptureThread:
+    """Continuously captures raw 16 kHz stereo PCM into StereoRingBuffer for hybrid Stage 2."""
+
+    def __init__(self, source: str, ring: StereoRingBuffer) -> None:
+        self._source = source
+        self._ring = ring
+        self._stop_ev = threading.Event()
+        self._proc: subprocess.Popen | None = None
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, name="hybrid-raw", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        p = self._proc
+        if p is not None and p.poll() is None:
+            try:
+                p.terminate()
+                p.wait(timeout=2)
+            except Exception:
+                p.kill()
+        self._proc = None
+
+    def _loop(self) -> None:
+        cmd = [
+            "pw-record",
+            "--target",
+            self._source,
+            "--raw",
+            "--format",
+            "s16",
+            "--rate",
+            str(SAMPLE_RATE),
+            "--channels",
+            "2",
+            "-",
+        ]
+        while not self._stop_ev.is_set():
+            log.info("[hybrid-raw] capture: %s", " ".join(cmd))
+            try:
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self._proc = p
+                assert p.stdout is not None
+                chunk_bytes = CHUNK_SAMPLES * 4
+                while not self._stop_ev.is_set():
+                    buf = bytearray()
+                    while len(buf) < chunk_bytes:
+                        part = p.stdout.read(chunk_bytes - len(buf))
+                        if not part:
+                            break
+                        buf.extend(part)
+                    if len(buf) < chunk_bytes:
+                        break
+                    arr = (
+                        np.frombuffer(buf, dtype=np.int16).astype(np.float32) / 32768.0
+                    ).reshape(-1, 2)
+                    self._ring.append(arr)
+            except Exception as exc:
+                if not self._stop_ev.is_set():
+                    log.warning("[hybrid-raw] error: %s", exc)
+            finally:
+                if self._proc is not None:
+                    try:
+                        self._proc.terminate()
+                        self._proc.wait(timeout=1)
+                    except Exception:
+                        pass
+                    self._proc = None
+            if not self._stop_ev.is_set():
+                time.sleep(1.0)
+
+
+def verify_hybrid_stereo_kws(
+    kws,
+    stereo_16k: np.ndarray,
+    tail_secs: float = HYBRID_CHECK_SECS,
+    trail_silence_samples: int = HYBRID_TRAIL_SILENCE_SAMPLES,
+) -> tuple[str, float]:
+    """Run Stage 2 KWS on ch0 and ch1 independently (avoids comb-filtering)."""
+    t0 = time.perf_counter()
+    if stereo_16k.size == 0:
+        return "", 0.0
+    arr = np.asarray(stereo_16k, dtype=np.float32).reshape(-1, 2)
+    max_len = int(round(tail_secs * SAMPLE_RATE))
+    if arr.shape[0] > max_len:
+        arr = arr[-max_len:]
+    kw = ""
+    for ch in (0, 1):
+        sig = arr[:, ch]
+        if trail_silence_samples > 0:
+            sig = np.concatenate([sig, np.zeros(trail_silence_samples, dtype=np.float32)])
+        stream = kws.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, sig)
+        while kws.is_ready(stream):
+            kws.decode_stream(stream)
+            res = kws.get_result(stream)
+            if res:
+                kw = res
+                break
+        if kw:
+            break
+    return kw, (time.perf_counter() - t0) * 1000.0
+
+
+class DualMicWakeWatcher:
+    """Manages standalone `deck-wake-dualmic` subprocess and exposes wake events."""
+
+    def __init__(self, suppress_check: Callable[[], bool] | None = None) -> None:
+        self._suppress_check = suppress_check
+        self._suppressed = threading.Event()
+        self._stop_ev = threading.Event()
+        self._q: queue.Queue[str] = queue.Queue()
+        self._proc: subprocess.Popen[str] | None = None
+        self._lock = threading.Lock()
+
+    def set_suppressed(self, value: bool) -> None:
+        if value:
+            self._suppressed.set()
+        else:
+            self._suppressed.clear()
+
+    def _is_suppressed(self) -> bool:
+        if self._suppressed.is_set():
+            return True
+        if self._suppress_check is not None:
+            try:
+                return bool(self._suppress_check())
+            except Exception:
+                return False
+        return False
+
+    def drain(self) -> None:
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+
+    def poll(self) -> str | None:
+        try:
+            return self._q.get_nowait()
+        except queue.Empty:
+            return None
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, name="dualmic-watch", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        with self._lock:
+            p = self._proc
+            if p is not None and p.poll() is None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=2)
+                except Exception:
+                    p.kill()
+            self._proc = None
+
+    def _log_stderr(self, stream) -> None:
+        try:
+            for line in stream:
+                line = line.strip()
+                if line:
+                    log.info("[dualmic] %s", line)
+        except Exception:
+            pass
+
+    def _loop(self) -> None:
+        cmd = [
+            DUALMIC_PYTHON,
+            "-u",
+            DUALMIC_BIN,
+            "--model",
+            DUALMIC_MODEL,
+            "--source",
+            DUALMIC_SOURCE,
+            "--threshold",
+            str(DUALMIC_THRESHOLD),
+            "--patience",
+            str(DUALMIC_PATIENCE),
+            "--cooldown-ms",
+            str(DUALMIC_COOLDOWN_MS),
+            "--min-rms",
+            str(DUALMIC_MIN_RMS),
+        ]
+        backoff = 1.0
+        while not self._stop_ev.is_set():
+            log.info("[init] launching dualmic wake detector: %s", " ".join(cmd))
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+            except Exception as exc:
+                log.error("[dualmic] failed to spawn: %s", exc)
+                time.sleep(min(5.0, backoff))
+                backoff = min(5.0, backoff * 2.0)
+                continue
+            with self._lock:
+                self._proc = proc
+            if proc.stderr is not None:
+                threading.Thread(target=self._log_stderr, args=(proc.stderr,), daemon=True).start()
+            try:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    if self._stop_ev.is_set():
+                        break
+                    line = raw.strip()
+                    if not line.startswith("WAKE"):
+                        continue
+                    if self._is_suppressed():
+                        log.info("[dualmic] ignored wake while suppressed/speaking: %s", line)
+                        continue
+                    backoff = 1.0
+                    self._q.put(line)
+            except Exception as exc:
+                if not self._stop_ev.is_set():
+                    log.warning("[dualmic] stdout read error: %s", exc)
+            finally:
+                with self._lock:
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=2)
+                        except Exception:
+                            proc.kill()
+                    self._proc = None
+            if not self._stop_ev.is_set():
+                log.warning("[dualmic] exited unexpectedly; restarting in %.1fs", backoff)
+                time.sleep(backoff)
+                backoff = min(5.0, backoff * 2.0)
+
+
+# ---------------------------------------------------------------- turn loop
+def capture_command(
+    mic: Mic,
+    events: DaemonEventPoster,
+    ack_ev: threading.Event | None = None,
+) -> tuple[np.ndarray | None, float | None]:
+    """Capture command after wake with 480 ms silence hangover and short-blip ignore."""
+    pre: list[np.ndarray] = []
+    chunks: list[np.ndarray] = []
+    voiced = 0
+    started = False
+    t0 = time.monotonic()
+    last_voice = t0
+
+    while True:
+        arr = mic.read()
+        if arr is None:
+            return None, None
+        rms = float(np.sqrt(np.mean(arr * arr)))
+        now = time.monotonic()
+        if ack_ev is not None and ack_ev.is_set():
+            pre.append(arr)
+            if len(pre) > PRE_ROLL_CHUNKS:
+                pre.pop(0)
+            continue
+        if rms >= SPEECH_RMS_THRESHOLD:
+            if not started:
+                started = True
+                chunks.extend(pre)
+                log.info("[vad] speech onset at +%.0fms (rms=%.4f)", (now - t0) * 1000, rms)
+                events.post("speech_start", source="vad")
+            last_voice = now
+            voiced += 1
+        if started:
+            chunks.append(arr)
+            if now - last_voice >= SILENCE_HANGOVER_SECS:
+                if voiced * CHUNK_SECS < MIN_SPEECH_SECS and (now - t0) < ONSET_TIMEOUT_SECS:
+                    log.info(
+                        "[vad] ignored short blip (voiced=%.2fs) -> continuing listen",
+                        voiced * CHUNK_SECS,
+                    )
+                    started = False
+                    voiced = 0
+                    chunks.clear()
+                    pre.clear()
+                    continue
+                vad_end = time.monotonic()
+                log.info(
+                    "[vad] silence %.0fms -> end of sentence (len=%.2fs, voiced=%.2fs)",
+                    SILENCE_HANGOVER_SECS * 1000,
+                    len(chunks) * CHUNK_SECS,
+                    voiced * CHUNK_SECS,
+                )
+                break
+            if now - t0 >= MAX_UTTERANCE_SECS:
+                vad_end = time.monotonic()
+                log.info("[vad] max utterance reached")
+                break
+        else:
+            pre.append(arr)
+            if len(pre) > PRE_ROLL_CHUNKS:
+                pre.pop(0)
+            if now - t0 >= ONSET_TIMEOUT_SECS:
+                vad_end = time.monotonic()
+                log.info("[vad] onset timeout (%.1fs)", ONSET_TIMEOUT_SECS)
+                break
+
+    if voiced * CHUNK_SECS < MIN_SPEECH_SECS:
+        return np.zeros(0, dtype=np.float32), vad_end
+    return np.concatenate(chunks), vad_end
+
+
+def wait_with_barge_in(
+    mic: Mic,
+    kws,
+    kstream,
+    speaker: StreamingSpeaker,
+    play_thread: threading.Thread,
+    cancel: TurnStreamCancel | None = None,
+) -> str | None:
+    """Monitor mic while speaking. Returns 'barge_in' if user interrupts."""
+    t0 = time.monotonic()
+    loud_streak = 0
+    while play_thread.is_alive():
+        arr = mic.read()
+        if arr is None:
+            if cancel is not None:
+                cancel.cancel()
+            speaker.stop()
+            return None
+        if time.monotonic() - t0 < ACK_GUARD_SECS:
+            if kws is not None and kstream is not None:
+                kws.reset_stream(kstream)
+            continue
+        rms = float(np.sqrt(np.mean(arr * arr)))
+        if rms >= BARGE_IN_RMS:
+            loud_streak += 1
+            if loud_streak >= BARGE_IN_CHUNKS:
+                log.info("[barge-in] user speech detected (rms=%.4f) -> stopping TTS", rms)
+                if cancel is not None:
+                    cancel.cancel()
+                speaker.stop()
+                return "barge_in"
+        else:
+            loud_streak = 0
+        if kws is not None and kstream is not None:
+            kstream.accept_waveform(SAMPLE_RATE, arr)
+            while kws.is_ready(kstream):
+                kws.decode_stream(kstream)
+                kw = kws.get_result(kstream)
+                if kw:
+                    kws.reset_stream(kstream)
+                    log.info("[barge-in] wake word '%s' detected -> stopping TTS", kw)
+                    if cancel is not None:
+                        cancel.cancel()
+                    speaker.stop()
+                    return "barge_in"
+    return None
+
+
+def run_turn(
+    mic: Mic,
+    kws,
+    kstream,
+    asr,
+    speaker: StreamingSpeaker,
+    events: DaemonEventPoster,
+    source: str,
+) -> str:
+    """Run one voice turn. Returns 'ok', 'barge_in', or 'mic_dead'."""
+    t_wake = time.monotonic()
+    log.info("[wake] ===== turn start (source=%s) =====", source)
+    events.post("wake", source=source, keyword=source.split(":", 1)[1] if ":" in source else source)
+
+    is_wake_src = source.startswith(("kws:", "hybrid:", "dualmic:"))
+    if is_wake_src:
+        speaker.play_ack_async()
+
+    audio, t_vad_end = capture_command(mic, events, ack_ev=speaker.ack_ev if is_wake_src else None)
+    if audio is None or t_vad_end is None:
+        return "mic_dead"
+    events.post("speech_end", source="vad")
+
+    t_asr_start = time.monotonic()
+    text = ""
+    if audio.size:
+        asr_audio = preprocess_for_asr(audio, SAMPLE_RATE) if ASR_PREPROCESS else audio
+        stream = asr.create_stream()
+        stream.accept_waveform(SAMPLE_RATE, asr_audio)
+        asr.decode_stream(stream)
+        text = (stream.result.text or "").strip()
+    t_asr_end = time.monotonic()
+    log.info(
+        "[asr] %.0fms for %.2fs audio (pre=%d) -> %r",
+        (t_asr_end - t_asr_start) * 1000,
+        audio.size / SAMPLE_RATE,
+        int(ASR_PREPROCESS),
+        text,
+    )
+
+    clause_q: queue.Queue[str | None] = queue.Queue()
+    if not text or PUNCT_ONLY.match(text):
+        play_th = speaker.start_stream(clause_q)
+        clause_q.put("没听清，请再说一次。")
+        clause_q.put(None)
+        barge = wait_with_barge_in(mic, kws, kstream, speaker, play_th)
+        if barge == "barge_in":
+            return "barge_in"
+        events.post("finish", source="asr_empty")
+        return "ok"
+
+    cancel = TurnStreamCancel()
+    play_th = speaker.start_stream(clause_q)
+    outcome: dict[str, Any] = {"reply": "", "first_tok_ts": None, "err": None}
+
+    def _run_sse() -> None:
+        try:
+            reply, first_tok_ts, err = stream_daemon_turn(text, clause_q, cancel, source="voice")
+            outcome["reply"] = reply
+            outcome["first_tok_ts"] = first_tok_ts
+            outcome["err"] = err
+            if not cancel.cancelled and (err or not reply):
+                why = err or "empty reply"
+                log.error("[daemon] turn failed: %s", why)
+                msg = "抱歉，刚才没连上后台，请再试一次。"
+                events.post("error", source="turn", reason=why, text=msg)
+                clause_q.put(msg)
+        finally:
+            clause_q.put(None)
+
+    sse_th = threading.Thread(target=_run_sse, name="daemon-sse", daemon=True)
+    sse_th.start()
+
+    barge = wait_with_barge_in(mic, kws, kstream, speaker, play_th, cancel=cancel)
+    sse_th.join(timeout=1.0 if barge == "barge_in" else 3.0)
+
+    t_tts_first = speaker.first_audio_ts or time.monotonic()
+    t_tts_done = speaker.done_ts or time.monotonic()
+    t_brain = outcome["first_tok_ts"] or t_tts_first
+    log.info(
+        "[timing] wake->vad=%.0fms | vad->asr=%.0fms | asr->tok=%.0fms | tok->tts=%.0fms | vad->tts=%.0fms | tts=%.0fms",
+        (t_vad_end - t_wake) * 1000,
+        (t_asr_end - t_vad_end) * 1000,
+        (t_brain - t_asr_end) * 1000,
+        (t_tts_first - t_brain) * 1000,
+        (t_tts_first - t_vad_end) * 1000,
+        (t_tts_done - t_tts_first) * 1000,
+    )
+
+    if barge == "barge_in":
+        return "barge_in"
+    events.post("finish", source="voice")
+    return "ok"
+
+
+# ---------------------------------------------------------------- main
+def main() -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    SPEAK_DIR.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s.%(msecs)03d [%(levelname)s] speech: %(message)s",
+        datefmt="%H:%M:%S",
+        handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler(STATE_DIR / "pipeline.log")],
+    )
+
+    if WAKE_ENGINE not in ("sherpa", "dualmic", "hybrid"):
+        log.error("[init] unknown DECK_WAKE_ENGINE=%r", WAKE_ENGINE)
+        return 2
+    if sherpa_onnx is None:
+        log.error("[init] sherpa_onnx is not installed in this Python environment")
+        return 2
+
+    events = DaemonEventPoster(API_BASE)
+    external_listen_ev = threading.Event()
+    ws_watcher = ExternalStateWsWatcher(DAEMON_WS_URL, external_listen_ev.set)
+    ws_watcher.start()
+
+    kws = build_kws() if WAKE_ENGINE in ("sherpa", "hybrid") else None
+    kws_loose = (
+        build_kws_loose()
+        if WAKE_ENGINE == "hybrid" and DUALMIC_BIAS_PROB > 0.0
+        else None
+    )
+    asr = build_asr()
+    log.info(
+        "[init] TTS engine=%s edge_voice=%s asr_preprocess=%s api=%s",
+        TTS_ENGINE,
+        TTS_EDGE_VOICE,
+        ASR_PREPROCESS,
+        API_BASE,
+    )
+    tts = build_tts()
+    ack_pcm = load_ack_pcm(tts)
+    speaker = StreamingSpeaker(tts, ack_pcm, events)
+
+    wake_watcher: DualMicWakeWatcher | None = None
+    if WAKE_ENGINE in ("dualmic", "hybrid"):
+        wake_watcher = DualMicWakeWatcher(
+            suppress_check=lambda: speaker.speaking_ev.is_set() or speaker.ack_ev.is_set()
+        )
+        wake_watcher.start()
+
+    stereo_ring = (
+        StereoRingBuffer(int(round(HYBRID_RING_SECS * SAMPLE_RATE)))
+        if WAKE_ENGINE == "hybrid"
+        else None
+    )
+    raw_stereo_th = (
+        RawStereoCaptureThread(DUALMIC_SOURCE, stereo_ring)
+        if stereo_ring is not None
+        else None
+    )
+    if raw_stereo_th is not None:
+        raw_stereo_th.start()
+
+    last_hybrid_miss_log = 0.0
+    suppressed_hybrid_misses = 0
+    stop_requested = False
+    active_mic: list[Mic | None] = [None]
+
+    def _on_signal(_signum, _frame) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        ws_watcher.stop()
+        if wake_watcher is not None:
+            wake_watcher.stop()
+        if raw_stereo_th is not None:
+            raw_stereo_th.stop()
+        speaker.stop()
+        m = active_mic[0]
+        if m is not None:
+            m.close()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    last_wake = 0.0
+    log.info("[init] speech worker ready (wake_engine=%s)", WAKE_ENGINE)
+
+    try:
+        while not stop_requested:
+            mic = Mic()
+            mic.open()
+            active_mic[0] = mic
+            kstream = kws.create_stream() if kws is not None else None
+            try:
+                while not stop_requested:
+                    samples = mic.read()
+                    if samples is None:
+                        if not stop_requested:
+                            log.warning("[mic] pw-record stream ended; reconnecting")
+                        break
+                    trigger: str | None = None
+                    if WAKE_ENGINE == "sherpa" and kws is not None and kstream is not None:
+                        kstream.accept_waveform(SAMPLE_RATE, samples)
+                        while kws.is_ready(kstream):
+                            kws.decode_stream(kstream)
+                            kw = kws.get_result(kstream)
+                            if kw:
+                                kws.reset_stream(kstream)
+                                if time.monotonic() - last_wake >= WAKE_COOLDOWN_SECS:
+                                    trigger = f"kws:{kw}"
+                                    log.info("[wake] keyword detected: %s", kw)
+                    elif wake_watcher is not None:
+                        evt = wake_watcher.poll()
+                        if evt is not None:
+                            now_cand = time.monotonic()
+                            if (
+                                now_cand - last_wake >= WAKE_COOLDOWN_SECS
+                                and not speaker.speaking_ev.is_set()
+                                and not speaker.ack_ev.is_set()
+                            ):
+                                if WAKE_ENGINE == "hybrid" and kws is not None and stereo_ring is not None:
+                                    prob = parse_dualmic_prob(evt)
+                                    tier = select_hybrid_tier(
+                                        prob,
+                                        bias_prob=DUALMIC_BIAS_PROB,
+                                        auto_trigger_prob=DUALMIC_AUTO_TRIGGER_PROB,
+                                        has_loose=kws_loose is not None,
+                                    )
+                                    if tier == "auto":
+                                        suppressed_hybrid_misses = 0
+                                        trigger = f"dualmic:{prob:.2f}"
+                                        log.info(
+                                            "[hybrid] candidate prob=%.3f tier=auto -> HIT (bypass sherpa)",
+                                            prob,
+                                        )
+                                    else:
+                                        verifier = kws_loose if tier == "loose" else kws
+                                        kw, elapsed_ms = verify_hybrid_stereo_kws(
+                                            verifier, stereo_ring.snapshot()
+                                        )
+                                        rechecked = False
+                                        if not kw:
+                                            deadline = time.monotonic() + HYBRID_RECHECK_DELAY_SECS
+                                            while time.monotonic() < deadline:
+                                                if mic.read() is None:
+                                                    break
+                                            kw2, ms2 = verify_hybrid_stereo_kws(
+                                                verifier, stereo_ring.snapshot()
+                                            )
+                                            kw = kw2
+                                            elapsed_ms += ms2
+                                            rechecked = True
+                                        tag = f"{kw!r}" if kw else "miss"
+                                        rc_note = " recheck" if rechecked else ""
+                                        if kw:
+                                            suppressed_hybrid_misses = 0
+                                            trigger = f"hybrid:{kw}"
+                                            log.info(
+                                                "[hybrid] candidate prob=%.3f tier=%s -> sherpa=%s (%.1fms%s) HIT",
+                                                prob,
+                                                tier,
+                                                tag,
+                                                elapsed_ms,
+                                                rc_note,
+                                            )
+                                        elif now_cand - last_hybrid_miss_log >= HYBRID_MISS_LOG_MIN_INTERVAL:
+                                            extra = (
+                                                f" [+{suppressed_hybrid_misses} suppressed]"
+                                                if suppressed_hybrid_misses
+                                                else ""
+                                            )
+                                            suppressed_hybrid_misses = 0
+                                            last_hybrid_miss_log = now_cand
+                                            log.info(
+                                                "[hybrid] candidate prob=%.3f tier=%s -> sherpa=%s (%.1fms%s)%s",
+                                                prob,
+                                                tier,
+                                                tag,
+                                                elapsed_ms,
+                                                rc_note,
+                                                extra,
+                                            )
+                                        else:
+                                            suppressed_hybrid_misses += 1
+                                else:
+                                    trigger = "dualmic:花花"
+                                    log.info("[wake] dualmic trigger: %s", evt)
+
+                    if trigger is None and external_listen_ev.is_set():
+                        external_listen_ev.clear()
+                        trigger = "tap/api"
+
+                    if trigger:
+                        src = trigger
+                        res = "ok"
+                        ws_watcher.set_in_turn(True)
+                        if wake_watcher is not None:
+                            wake_watcher.set_suppressed(True)
+                            wake_watcher.drain()
+                        try:
+                            while not stop_requested:
+                                res = run_turn(mic, kws, kstream, asr, speaker, events, src)
+                                if res == "barge_in":
+                                    src = "barge_in"
+                                    continue
+                                break
+                        finally:
+                            external_listen_ev.clear()
+                            ws_watcher.set_in_turn(False)
+                            if wake_watcher is not None:
+                                wake_watcher.drain()
+                                wake_watcher.set_suppressed(False)
+                        if res == "mic_dead":
+                            events.post("finish", source="mic_dead")
+                            break
+                        last_wake = time.monotonic()
+                        if kws is not None and kstream is not None:
+                            kws.reset_stream(kstream)
+            finally:
+                active_mic[0] = None
+                speaker.stop()
+                mic.close()
+            if not stop_requested:
+                time.sleep(1.5)
+    finally:
+        ws_watcher.stop()
+        if wake_watcher is not None:
+            wake_watcher.stop()
+        if raw_stereo_th is not None:
+            raw_stereo_th.stop()
+        speaker.stop()
+        events.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

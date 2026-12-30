@@ -1,0 +1,14 @@
+[Unit]
+Description=Huahua speech worker (speech_worker.py)
+PartOf=deck-assistant-session.target
+After=deck-mic-pipeline.service deck-assistant-voice.service
+Wants=deck-mic-pipeline.service deck-assistant-voice.service
+
+[Service]
+Type=simple
+ExecStart=/usr/share/deck-assistant/kws-venv/bin/python -u %h/.local/share/deck-assistant/speech_worker.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=deck-assistant-session.target
