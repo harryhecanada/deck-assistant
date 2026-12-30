@@ -630,7 +630,11 @@ struct StreamingTagFilter {
     trim_leading_ws: bool,
     current_emotion: Option<String>,
     emotion_dirty: bool,
+    thinking_fallback: String,
+    emitted_any_spoken: bool,
 }
+
+const MAX_THINKING_FALLBACK_BYTES: usize = 16 * 1024;
 
 impl StreamingTagFilter {
     fn emotion(&self) -> Option<&str> {
@@ -651,6 +655,7 @@ impl StreamingTagFilter {
         self.suppress_thinking = false;
         self.in_xml_think = false;
         self.trim_leading_ws = false;
+        self.thinking_fallback.clear();
     }
 
     fn push(&mut self, chunk: &str) -> Option<String> {
@@ -662,7 +667,37 @@ impl StreamingTagFilter {
     }
 
     fn finish(&mut self) -> Option<String> {
-        self.drain(true)
+        if let Some(out) = self.drain(true) {
+            return Some(out);
+        }
+        if !self.emitted_any_spoken && !self.thinking_fallback.trim().is_empty() {
+            let fallback = self.thinking_fallback.trim_start().to_string();
+            self.thinking_fallback.clear();
+            self.emitted_any_spoken = true;
+            return Some(fallback);
+        }
+        None
+    }
+
+    fn push_thinking_fallback(&mut self, text: &str) {
+        if text.is_empty() || self.in_xml_think {
+            return;
+        }
+        let remaining = MAX_THINKING_FALLBACK_BYTES.saturating_sub(self.thinking_fallback.len());
+        if remaining == 0 {
+            return;
+        }
+        if text.len() <= remaining {
+            self.thinking_fallback.push_str(text);
+        } else {
+            let mut end = remaining;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                self.thinking_fallback.push_str(&text[..end]);
+            }
+        }
     }
 
     fn set_emotion(&mut self, tag: &str) {
@@ -692,7 +727,11 @@ impl StreamingTagFilter {
     }
 
     fn emit_text(&mut self, out: &mut String, text: &str) {
-        if self.suppress_thinking || text.is_empty() {
+        if text.is_empty() {
+            return;
+        }
+        if self.suppress_thinking {
+            self.push_thinking_fallback(text);
             return;
         }
         let slice = if self.trim_leading_ws {
@@ -802,7 +841,12 @@ impl StreamingTagFilter {
                     let total_len = open_len + rel_end + close_ch.len_utf8();
                     self.buf.drain(..total_len);
                     self.set_emotion(&tag);
-                    self.suppress_thinking = tag == "thinking";
+                    if tag == "thinking" {
+                        self.suppress_thinking = true;
+                    } else {
+                        self.suppress_thinking = false;
+                        self.thinking_fallback.clear();
+                    }
                     self.trim_leading_ws = true;
                     continue;
                 }
@@ -818,7 +862,12 @@ impl StreamingTagFilter {
             self.emit_text(&mut out, &open);
         }
 
-        (!out.is_empty()).then_some(out)
+        if !out.is_empty() {
+            self.emitted_any_spoken = true;
+            Some(out)
+        } else {
+            None
+        }
     }
 }
 
@@ -4265,6 +4314,33 @@ mod tests {
         assert_eq!(f16.push("[thinking]"), None);
         assert_eq!(f16.finish(), None);
         assert_eq!(f16.emotion(), Some("thinking"));
+
+        // [thinking] with whitespace only still yields None at finish()
+        let mut f17 = StreamingTagFilter::default();
+        assert_eq!(f17.push("[thinking]   \n\t "), None);
+        assert_eq!(f17.finish(), None);
+        assert_eq!(f17.emotion(), Some("thinking"));
+
+        // [thinking] as the final user-facing reply (no ToolCall, no other tag, no prior spoken)
+        let mut f18 = StreamingTagFilter::default();
+        assert_eq!(f18.push("[thinking] final answer"), None);
+        assert_eq!(f18.finish(), Some("final answer".into()));
+        assert_eq!(f18.emotion(), Some("thinking"));
+        assert_eq!(f18.finish(), None);
+
+        // XML <think>...</think> with no following text never emits fallback
+        let mut f19 = StreamingTagFilter::default();
+        assert_eq!(f19.push("<think>secret</think>"), None);
+        assert_eq!(f19.finish(), None);
+
+        // [thinking] with nested XML <think>...</think> flushes only non-XML text
+        let mut f20 = StreamingTagFilter::default();
+        assert_eq!(
+            f20.push("[thinking] intermediate <think>private</think> visible answer"),
+            None
+        );
+        assert_eq!(f20.finish(), Some("intermediate visible answer".into()));
+        assert_eq!(f20.emotion(), Some("thinking"));
     }
 
     #[test]
@@ -6127,6 +6203,83 @@ mod tests {
         assert!(
             sse_text.contains("\"stage\":\"waiting\""),
             "expected waiting feedback not to be cancelled by suppressed thinking: {sse_text}"
+        );
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    struct ToolCallThenThinkingFinalHarness;
+
+    #[async_trait::async_trait]
+    impl deck_harness::AgentHarness for ToolCallThenThinkingFinalHarness {
+        async fn send_turn(
+            &self,
+            _prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, deck_harness::HarnessError> {
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(HarnessEvent::ToolCall {
+                        name: "lookup".into(),
+                        args: json!({ "id": 804 }),
+                    })
+                    .await;
+                let _ = tx
+                    .send(HarnessEvent::Delta(
+                        "[thinking] Final answer after tool call.".into(),
+                    ))
+                    .await;
+                let _ = tx.send(HarnessEvent::Done).await;
+            });
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_turn_flushes_thinking_fallback_when_no_other_spoken_text() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = Box::new(ToolCallThenThinkingFinalHarness);
+        let mut state = AppState::new(&cfg, harness, false);
+        let state_mut = Arc::get_mut(&mut state).unwrap();
+        state_mut.ui_state_path = None;
+        let app = build_router(Arc::clone(&state));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "text": "check status",
+                            "source": "voice"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse_text = String::from_utf8(body_bytes.to_vec()).unwrap();
+
+        assert!(
+            sse_text.contains("event: delta")
+                && sse_text.contains("Final answer after tool call."),
+            "expected thinking fallback delta in SSE: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("event: clause")
+                && sse_text.contains("Final answer after tool call."),
+            "expected thinking fallback clause in SSE: {sse_text}"
+        );
+        assert!(
+            sse_text.contains("\"emotion\":\"thinking\""),
+            "expected thinking emotion event in SSE: {sse_text}"
         );
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
