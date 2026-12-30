@@ -143,6 +143,12 @@ async fn main() -> Result<()> {
                     HarnessEvent::ToolCall { name, args } => {
                         println!("[tool:{name}] {args}");
                     }
+                    HarnessEvent::ApprovalRequest(req) => {
+                        println!("[approval:{}] {}", req.request_id, req.command);
+                    }
+                    HarnessEvent::ApprovalCancelled { request_id } => {
+                        println!("[approval_cancelled:{request_id}]");
+                    }
                     HarnessEvent::Done => break,
                     HarnessEvent::Error(msg) => {
                         anyhow::bail!("harness error: {msg}");

@@ -32,10 +32,29 @@ pub enum HarnessError {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub request_id: String,
+    pub session_id: String,
+    pub command: String,
+    pub description: String,
+    pub choices: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<String>,
+    #[serde(default)]
+    pub smart_denied: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HarnessEvent {
     Delta(String),
     ToolCall { name: String, args: Value },
+    ApprovalRequest(ApprovalRequest),
+    ApprovalCancelled { request_id: String },
     Done,
     Error(String),
 }
@@ -94,6 +113,24 @@ pub trait AgentHarness: Send + Sync {
 
     fn as_session_harness(&self) -> Option<&dyn SessionHarness> {
         None
+    }
+
+    async fn ack_approval(&self, _session_id: &str, _request_id: &str) -> Result<bool, HarnessError> {
+        Err(HarnessError::Protocol(
+            "approvals not supported by harness".into(),
+        ))
+    }
+
+    async fn respond_approval(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _choice: &str,
+        _reason: Option<&str>,
+    ) -> Result<usize, HarnessError> {
+        Err(HarnessError::Protocol(
+            "approvals not supported by harness".into(),
+        ))
     }
 }
 
@@ -200,6 +237,34 @@ impl AgentHarness for MultiHarness {
         self.harnesses
             .iter()
             .find_map(|(_, h)| h.as_session_harness())
+    }
+
+    async fn ack_approval(&self, session_id: &str, request_id: &str) -> Result<bool, HarnessError> {
+        let target = self
+            .by_kind("hermes_gateway")
+            .or_else(|| self.harnesses.first().map(|(_, h)| h.as_ref()))
+            .ok_or_else(|| {
+                HarnessError::Config("no harnesses configured in MultiHarness".into())
+            })?;
+        target.ack_approval(session_id, request_id).await
+    }
+
+    async fn respond_approval(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        choice: &str,
+        reason: Option<&str>,
+    ) -> Result<usize, HarnessError> {
+        let target = self
+            .by_kind("hermes_gateway")
+            .or_else(|| self.harnesses.first().map(|(_, h)| h.as_ref()))
+            .ok_or_else(|| {
+                HarnessError::Config("no harnesses configured in MultiHarness".into())
+            })?;
+        target
+            .respond_approval(session_id, request_id, choice, reason)
+            .await
     }
 }
 
@@ -469,5 +534,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(info.session_id, "s1");
+    }
+
+    struct MockApprovalHarness {
+        ack_result: bool,
+        respond_result: usize,
+    }
+
+    #[async_trait]
+    impl AgentHarness for MockApprovalHarness {
+        async fn send_turn(
+            &self,
+            _prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, HarnessError> {
+            let (_tx, rx) = mpsc::channel(1);
+            Ok(rx)
+        }
+
+        async fn ack_approval(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
+        ) -> Result<bool, HarnessError> {
+            Ok(self.ack_result)
+        }
+
+        async fn respond_approval(
+            &self,
+            _session_id: &str,
+            _request_id: &str,
+            _choice: &str,
+            _reason: Option<&str>,
+        ) -> Result<usize, HarnessError> {
+            Ok(self.respond_result)
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_harness_forwards_approval_methods_to_hermes_gateway() {
+        let multi = MultiHarness::new(vec![
+            ("stdio_cli".into(), Box::new(MockHarness)),
+            (
+                "hermes_gateway".into(),
+                Box::new(MockApprovalHarness {
+                    ack_result: true,
+                    respond_result: 2,
+                }),
+            ),
+        ]);
+
+        assert_eq!(multi.ack_approval("s1", "r1").await.unwrap(), true);
+        assert_eq!(
+            multi
+                .respond_approval("s1", "r1", "once", None)
+                .await
+                .unwrap(),
+            2
+        );
+
+        // Falls back to first harness when hermes_gateway is absent.
+        let without_hermes = MultiHarness::new(vec![(
+            "custom".into(),
+            Box::new(MockApprovalHarness {
+                ack_result: false,
+                respond_result: 1,
+            }),
+        )]);
+        assert_eq!(without_hermes.ack_approval("s1", "r1").await.unwrap(), false);
+        assert_eq!(
+            without_hermes
+                .respond_approval("s1", "r1", "deny", Some("no"))
+                .await
+                .unwrap(),
+            1
+        );
     }
 }

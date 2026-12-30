@@ -32,7 +32,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use crate::hardware;
 use crate::smarthome;
 use crate::state::{
-    save_persisted_active_avatar, unix_now, unix_now_f64, AppState, WsMessage,
+    save_persisted_active_avatar, unix_now, unix_now_f64, AppState, PendingApproval, WsMessage,
 };
 use crate::tts_cache;
 
@@ -108,6 +108,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/voice/wake", post(post_voice_wake))
         .route("/api/voice/event", post(post_voice_event))
         .route("/api/voice/turn", post(post_voice_turn))
+        .route("/api/approvals", get(get_approvals))
+        .route("/api/approvals/respond", post(post_approval_respond))
         .route("/api/voice/floor", get(get_voice_floor))
         .route("/api/voice/control", post(post_voice_control))
         .route("/api/voice/hs/status", get(get_voice_hs_status))
@@ -175,6 +177,115 @@ pub fn resolve_ui_dir(configured: Option<&str>) -> Option<PathBuf> {
     }
 
     None
+}
+
+#[derive(Debug, Deserialize)]
+struct ApprovalRespondBody {
+    request_id: String,
+    choice: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+const VALID_APPROVAL_CHOICES: &[&str] = &["once", "session", "always", "deny"];
+
+async fn get_approvals(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let pending = state.pending_approvals.read().await.clone();
+    Json(json!({ "pending": pending }))
+}
+
+async fn post_approval_respond(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ApprovalRespondBody>,
+) -> Response {
+    let request_id = body.request_id.trim().to_string();
+    let choice = body.choice.trim().to_string();
+    if request_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "request_id is required" })),
+        )
+            .into_response();
+    }
+    if !VALID_APPROVAL_CHOICES.contains(&choice.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("invalid approval choice: {choice}") })),
+        )
+            .into_response();
+    }
+
+    let pending_entry = state
+        .pending_approvals
+        .read()
+        .await
+        .iter()
+        .find(|item| item.request_id == request_id)
+        .cloned();
+
+    let session_id = pending_entry
+        .as_ref()
+        .map(|item| item.session_id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            body.session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
+
+    let Some(session_id) = session_id else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("unknown approval request_id: {request_id}") })),
+        )
+            .into_response();
+    };
+
+    if let Some(entry) = &pending_entry {
+        if !entry.choices.is_empty() && !entry.choices.iter().any(|c| c == &choice) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("choice '{choice}' is not allowed for request_id '{request_id}'")
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    match state
+        .harness
+        .respond_approval(&session_id, &request_id, &choice, body.reason.as_deref())
+        .await
+    {
+        Ok(resolved) => {
+            state.remove_pending_approval(&request_id).await;
+            let _ = state.ws_tx.send(WsMessage::ApprovalResolved {
+                request_id: request_id.clone(),
+                choice: Some(choice.clone()),
+                resolved,
+            });
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "request_id": request_id,
+                    "choice": choice,
+                    "resolved": resolved,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn get_health(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -612,6 +723,19 @@ async fn post_voice_prompt(
                             }
                             HarnessEvent::ToolCall { name, args } => {
                                 tracing::info!(tool = %name, args = %args, "harness tool call");
+                            }
+                            HarnessEvent::ApprovalRequest(req) => {
+                                tracing::debug!(
+                                    request_id = %req.request_id,
+                                    command = %req.command,
+                                    "ignoring approval request on voice prompt turn"
+                                );
+                            }
+                            HarnessEvent::ApprovalCancelled { request_id } => {
+                                tracing::debug!(
+                                    request_id = %request_id,
+                                    "ignoring approval cancelled on voice prompt turn"
+                                );
                             }
                             HarnessEvent::Done => {
                                 if let Some(pending) = stripper.finish() {
@@ -1472,6 +1596,41 @@ async fn post_voice_turn(
                                 json!({ "name": name, "args": args }),
                             )))
                             .await;
+                    }
+                    HarnessEvent::ApprovalRequest(req) => {
+                        let approval = PendingApproval::from_request(req, unix_now_f64());
+                        task_state.upsert_pending_approval(approval.clone()).await;
+
+                        let ack_state = Arc::clone(&task_state);
+                        let ack_sid = approval.session_id.clone();
+                        let ack_rid = approval.request_id.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = ack_state.harness.ack_approval(&ack_sid, &ack_rid).await
+                            {
+                                tracing::debug!(
+                                    request_id = %ack_rid,
+                                    error = %err,
+                                    "approval.received ack failed"
+                                );
+                            }
+                        });
+
+                        let _ = task_state.ws_tx.send(WsMessage::ApprovalRequest {
+                            approval: approval.clone(),
+                        });
+                        let _ = tx.try_send(Ok(sse_json("approval", json!(approval))));
+                    }
+                    HarnessEvent::ApprovalCancelled { request_id } => {
+                        task_state.remove_pending_approval(&request_id).await;
+                        let _ = task_state.ws_tx.send(WsMessage::ApprovalResolved {
+                            request_id: request_id.clone(),
+                            choice: None,
+                            resolved: 0,
+                        });
+                        let _ = tx.try_send(Ok(sse_json(
+                            "approval_cancelled",
+                            json!({ "request_id": request_id }),
+                        )));
                     }
                     HarnessEvent::Done => {
                         cancel_feedback();
@@ -5562,6 +5721,394 @@ mod tests {
             "expected exactly 1 WS VoiceFeedback waiting event"
         );
         assert!(ws_saw_cleared, "expected WS VoiceFeedback cleared event");
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    struct ApprovalMockHarness {
+        events: Vec<HarnessEvent>,
+        acked: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+        responded: Arc<tokio::sync::Mutex<Vec<(String, String, String, Option<String>)>>>,
+        respond_ok: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl deck_harness::AgentHarness for ApprovalMockHarness {
+        async fn send_turn(
+            &self,
+            _prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, deck_harness::HarnessError> {
+            let (tx, rx) = mpsc::channel(16);
+            let events = self.events.clone();
+            tokio::spawn(async move {
+                for ev in events {
+                    let _ = tx.send(ev).await;
+                }
+            });
+            Ok(rx)
+        }
+
+        async fn ack_approval(
+            &self,
+            session_id: &str,
+            request_id: &str,
+        ) -> Result<bool, deck_harness::HarnessError> {
+            self.acked
+                .lock()
+                .await
+                .push((session_id.to_string(), request_id.to_string()));
+            Ok(true)
+        }
+
+        async fn respond_approval(
+            &self,
+            session_id: &str,
+            request_id: &str,
+            choice: &str,
+            reason: Option<&str>,
+        ) -> Result<usize, deck_harness::HarnessError> {
+            self.responded.lock().await.push((
+                session_id.to_string(),
+                request_id.to_string(),
+                choice.to_string(),
+                reason.map(String::from),
+            ));
+            if self.respond_ok {
+                Ok(1)
+            } else {
+                Err(deck_harness::HarnessError::Protocol("boom".into()))
+            }
+        }
+    }
+
+    fn sample_approval_request(request_id: &str) -> deck_harness::ApprovalRequest {
+        deck_harness::ApprovalRequest {
+            request_id: request_id.into(),
+            session_id: "sid-approval".into(),
+            command: "systemctl --user restart pipewire".into(),
+            description: "Restart PipeWire".into(),
+            choices: vec!["once".into(), "deny".into()],
+            tool_name: Some("terminal".into()),
+            kind: Some("command".into()),
+            risk: Some("medium".into()),
+            smart_denied: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_turn_approval_request_populates_api_and_emits_ws_and_sse() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let acked = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let responded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let harness = Box::new(ApprovalMockHarness {
+            events: vec![
+                HarnessEvent::ApprovalRequest(sample_approval_request("req-1")),
+                HarnessEvent::Done,
+            ],
+            acked: Arc::clone(&acked),
+            responded,
+            respond_ok: true,
+        });
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(Arc::clone(&state));
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "text": "restart audio" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            sse.contains("event: approval") && sse.contains("\"request_id\":\"req-1\""),
+            "expected SSE approval event, got: {sse}"
+        );
+
+        let get_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/approvals")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(get_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(get_json["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(get_json["pending"][0]["request_id"], "req-1");
+        assert_eq!(get_json["pending"][0]["session_id"], "sid-approval");
+
+        let mut saw_ws_approval = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if let WsMessage::ApprovalRequest { approval } = msg {
+                assert_eq!(approval.request_id, "req-1");
+                saw_ws_approval = true;
+            }
+        }
+        assert!(saw_ws_approval, "expected WS ApprovalRequest broadcast");
+
+        // Wait briefly for the spawned best-effort ack_approval task.
+        for _ in 0..20 {
+            if !acked.lock().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            *acked.lock().await,
+            vec![("sid-approval".into(), "req-1".into())]
+        );
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn approval_respond_validates_and_resolves_pending_request() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let responded = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let harness = Box::new(ApprovalMockHarness {
+            events: Vec::new(),
+            acked: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            responded: Arc::clone(&responded),
+            respond_ok: true,
+        });
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        state
+            .upsert_pending_approval(PendingApproval::from_request(
+                sample_approval_request("req-2"),
+                unix_now_f64(),
+            ))
+            .await;
+        let app = build_router(Arc::clone(&state));
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        // Invalid choice -> 400
+        let bad_choice = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/approvals/respond")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "request_id": "req-2", "choice": "yolo" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_choice.status(), StatusCode::BAD_REQUEST);
+
+        // Valid global choice but not allowed by req-2's choices -> 400
+        let disallowed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/approvals/respond")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "request_id": "req-2", "choice": "always" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disallowed.status(), StatusCode::BAD_REQUEST);
+
+        // Unknown request_id without session_id -> 404
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/approvals/respond")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "request_id": "req-missing", "choice": "once" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Valid choice -> 200, removes pending, broadcasts ApprovalResolved
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/approvals/respond")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "request_id": "req-2",
+                            "choice": "once",
+                            "reason": "user approved"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(ok_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["request_id"], "req-2");
+        assert_eq!(ok_json["choice"], "once");
+        assert_eq!(ok_json["resolved"], 1);
+        assert!(state.pending_approvals.read().await.is_empty());
+        assert_eq!(
+            *responded.lock().await,
+            vec![(
+                "sid-approval".into(),
+                "req-2".into(),
+                "once".into(),
+                Some("user approved".into()),
+            )]
+        );
+
+        let mut saw_resolved = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if let WsMessage::ApprovalResolved {
+                request_id,
+                choice,
+                resolved,
+            } = msg
+            {
+                assert_eq!(request_id, "req-2");
+                assert_eq!(choice.as_deref(), Some("once"));
+                assert_eq!(resolved, 1);
+                saw_resolved = true;
+            }
+        }
+        assert!(saw_resolved, "expected WS ApprovalResolved broadcast");
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn voice_turn_approval_cancelled_clears_pending_and_broadcasts_resolved() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = Box::new(ApprovalMockHarness {
+            events: vec![
+                HarnessEvent::ApprovalRequest(sample_approval_request("req-cancel")),
+                HarnessEvent::ApprovalCancelled {
+                    request_id: "req-cancel".into(),
+                },
+                HarnessEvent::Done,
+            ],
+            acked: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            responded: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            respond_ok: true,
+        });
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(Arc::clone(&state));
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "text": "cancel test" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sse = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            sse.contains("event: approval_cancelled") && sse.contains("req-cancel"),
+            "expected SSE approval_cancelled event, got: {sse}"
+        );
+        assert!(state.pending_approvals.read().await.is_empty());
+
+        let mut saw_resolved = false;
+        while let Ok(msg) = ws_rx.try_recv() {
+            if let WsMessage::ApprovalResolved {
+                request_id,
+                choice,
+                resolved,
+            } = msg
+            {
+                assert_eq!(request_id, "req-cancel");
+                assert_eq!(choice, None);
+                assert_eq!(resolved, 0);
+                saw_resolved = true;
+            }
+        }
+        assert!(saw_resolved, "expected WS ApprovalResolved broadcast");
+
+        let _ = std::fs::remove_file(&state.audio_settings_path);
+    }
+
+    #[tokio::test]
+    async fn approval_respond_returns_502_and_preserves_pending_on_harness_error() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let harness = Box::new(ApprovalMockHarness {
+            events: Vec::new(),
+            acked: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            responded: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            respond_ok: false,
+        });
+        let mut state = AppState::new(&cfg, harness, false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        state
+            .upsert_pending_approval(PendingApproval::from_request(
+                sample_approval_request("req-err"),
+                unix_now_f64(),
+            ))
+            .await;
+        let app = build_router(Arc::clone(&state));
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/approvals/respond")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "request_id": "req-err", "choice": "once" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let pending = state.pending_approvals.read().await;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request_id, "req-err");
+        drop(pending);
 
         let _ = std::fs::remove_file(&state.audio_settings_path);
     }
