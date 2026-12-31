@@ -164,6 +164,8 @@ pub const ALLOWED_EMOTIONS: &[&str] = &[
     "excited",
 ];
 
+pub const ALLOWED_VOCAL_CUES: &[&str] = &["sigh", "laugh"];
+
 pub fn is_safe_avatar_id(id: &str) -> bool {
     !id.is_empty()
         && id != "."
