@@ -1544,7 +1544,15 @@ impl MoodClauseChunker {
             }
             DemuxEvent::Emotion(em) => {
                 let raw = self.splitter.finish();
-                let flushed = self.wrap_clauses(raw);
+                let flushed = raw
+                    .into_iter()
+                    .map(|(index, text)| VoiceClause {
+                        index,
+                        text,
+                        emotion: self.current_emotion.clone(),
+                        nonverbals: Vec::new(),
+                    })
+                    .collect();
                 self.current_emotion = em;
                 flushed
             }
