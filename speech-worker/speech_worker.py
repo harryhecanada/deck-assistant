@@ -1852,9 +1852,33 @@ class TurnStreamCancel:
                 pass
 
 
+def _post_avatar_emotion_async(emotion: str, base_url: str = API_BASE) -> None:
+    """Best-effort non-blocking POST /api/avatar/emotion right before clause playback."""
+    em = str(emotion or "").strip().lower()
+    if not em:
+        return
+    url = f"{base_url.rstrip('/')}/api/avatar/emotion"
+    body = json.dumps({"emotion": em}, ensure_ascii=False).encode("utf-8")
+
+    def _send() -> None:
+        try:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                resp.read()
+        except Exception as exc:
+            log.debug("[avatar] emotion sync failed (%s): %s", em, exc)
+
+    threading.Thread(target=_send, name="avatar-emotion", daemon=True).start()
+
+
 def stream_daemon_turn(
     prompt: str,
-    clause_q: queue.Queue[str | None],
+    clause_q: queue.Queue[str | tuple[str, str] | None],
     cancel: TurnStreamCancel,
     source: str = "voice",
 ) -> tuple[str, float | None, str | None]:
@@ -1907,7 +1931,8 @@ def stream_daemon_turn(
                         continue
                     tts_clause = strip_spoken_tags(strip_no_reply_token(clause))
                     if tts_clause:
-                        clause_q.put(tts_clause)
+                        emotion = str(payload.get("emotion") or "").strip().lower()
+                        clause_q.put((tts_clause, emotion) if emotion else tts_clause)
             elif ev == "error":
                 return "", first_tok_ts, str(payload.get("error") or "daemon turn error")
             elif ev == "done":
@@ -1917,7 +1942,8 @@ def stream_daemon_turn(
                 if not clauses_seen and reply and not is_no_reply(reply):
                     tts_reply = strip_spoken_tags(strip_no_reply_token(reply))
                     if tts_reply:
-                        clause_q.put(tts_reply)
+                        emotion = str(payload.get("emotion") or "").strip().lower()
+                        clause_q.put((tts_reply, emotion) if emotion else tts_reply)
                 return reply, first_tok_ts, None
     except Exception as exc:
         if cancel.cancelled:
@@ -2512,7 +2538,7 @@ class StreamingSpeaker:
         self._flag.unlink(missing_ok=True)
         self.speaking_ev.clear()
 
-    def start_stream(self, clause_q: queue.Queue[str | None]) -> threading.Thread:
+    def start_stream(self, clause_q: queue.Queue[str | tuple[str, str] | None]) -> threading.Thread:
         with self._lock:
             if self._cancel_ev is not None:
                 self._cancel_ev.set()
@@ -2522,12 +2548,12 @@ class StreamingSpeaker:
         self._paused_ev.clear()
         self.first_audio_ts = None
         self.done_ts = None
-        audio_q: queue.Queue[tuple[bytes, int, str, str, float] | None] = queue.Queue(
+        audio_q: queue.Queue[tuple[bytes, int, str, str, float, str] | None] = queue.Queue(
             maxsize=8 if TTS_ENGINE == "qwen" else 2
         )
 
         def _put_audio(
-            item: tuple[bytes, int, str, str, float] | None,
+            item: tuple[bytes, int, str, str, float, str] | None,
             cancel_ev: threading.Event,
         ) -> bool:
             while not cancel_ev.is_set():
@@ -2542,11 +2568,17 @@ class StreamingSpeaker:
             try:
                 while not cancel_ev.is_set():
                     try:
-                        clause = clause_q.get(timeout=0.1)
+                        q_item = clause_q.get(timeout=0.1)
                     except queue.Empty:
                         continue
-                    if clause is None or cancel_ev.is_set():
+                    if q_item is None or cancel_ev.is_set():
                         break
+                    if isinstance(q_item, tuple):
+                        clause = q_item[0]
+                        emotion = str(q_item[1]).strip().lower() if len(q_item) > 1 and q_item[1] else ""
+                    else:
+                        clause = q_item
+                        emotion = ""
                     clean = re.sub(r"\s+", " ", re.sub(r"[「」*#`]+", "", clause)).strip()
                     if not clean:
                         continue
@@ -2561,8 +2593,9 @@ class StreamingSpeaker:
                                     continue
                                 synth_ms = (time.monotonic() - t0) * 1000.0 if not emitted else 0.0
                                 seg_text = clean if not emitted else ""
+                                seg_emotion = emotion if not emitted else ""
                                 emitted = True
-                                if not _put_audio((pcm, sr, src, seg_text, synth_ms), cancel_ev):
+                                if not _put_audio((pcm, sr, src, seg_text, synth_ms, seg_emotion), cancel_ev):
                                     return
                         except Exception as exc:
                             if not cancel_ev.is_set():
@@ -2571,7 +2604,7 @@ class StreamingSpeaker:
                                     pcm, sr, src = self._synth_clause(clean)
                                     synth_ms = (time.monotonic() - t0) * 1000.0
                                     if not cancel_ev.is_set() and pcm:
-                                        if not _put_audio((pcm, sr, src, clean, synth_ms), cancel_ev):
+                                        if not _put_audio((pcm, sr, src, clean, synth_ms, emotion), cancel_ev):
                                             return
                                 else:
                                     log.warning("[tts] qwen stream interrupted: %s", exc)
@@ -2580,7 +2613,7 @@ class StreamingSpeaker:
                     synth_ms = (time.monotonic() - t0) * 1000.0
                     if cancel_ev.is_set() or not pcm:
                         continue
-                    if not _put_audio((pcm, sr, src, clean, synth_ms), cancel_ev):
+                    if not _put_audio((pcm, sr, src, clean, synth_ms, emotion), cancel_ev):
                         break
             finally:
                 _put_audio(None, cancel_ev)
@@ -2594,6 +2627,7 @@ class StreamingSpeaker:
             threading.Thread(target=_prefetch, args=(cancel_ev,), daemon=True).start()
             p: subprocess.Popen | None = None
             p_sr: int | None = None
+            last_played_emotion = ""
             try:
                 while not cancel_ev.is_set():
                     try:
@@ -2602,13 +2636,16 @@ class StreamingSpeaker:
                         continue
                     if item is None or cancel_ev.is_set():
                         break
-                    pcm, sr, src, text, synth_ms = item
+                    pcm, sr, src, text, synth_ms, emotion = item
                     if p is None or p_sr != sr or p.poll() is not None:
                         self._close_pacat(p, drain=True, cancel_ev=cancel_ev)
                         p = self._open_pacat(sr, cancel_ev=cancel_ev)
                         p_sr = sr
                         if p is None:
                             break
+                    if emotion and emotion != last_played_emotion:
+                        last_played_emotion = emotion
+                        _post_avatar_emotion_async(emotion)
                     if self.first_audio_ts is None:
                         self.first_audio_ts = time.monotonic()
                         log.info(

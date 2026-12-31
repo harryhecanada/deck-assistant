@@ -2130,6 +2130,29 @@ class TestContinuousVoiceEdgeGlue(unittest.TestCase):
         self.assertEqual(pushed_only, [])
         self.assertEqual(reply_only, "[NO_REPLY]")
 
+        # Clause emotion metadata passes through as (text, emotion) while plain clauses stay str.
+        pushed_em, reply_em = _run_with_sse(
+            [
+                b"event: clause\n",
+                b'data: {"clause": "Oof, rough.", "index": 0, "emotion": "neutral"}\n',
+                b"\n",
+                b"event: clause\n",
+                b'data: {"clause": "Can you check?", "index": 1, "emotion": "SAD"}\n',
+                b"\n",
+                b"event: clause\n",
+                b'data: {"clause": "Plain clause.", "index": 2}\n',
+                b"\n",
+                b"event: done\n",
+                b'data: {"reply": "Oof, rough. Can you check? Plain clause."}\n',
+                b"\n",
+            ]
+        )
+        self.assertEqual(
+            pushed_em,
+            [("Oof, rough.", "neutral"), ("Can you check?", "sad"), "Plain clause."],
+        )
+        self.assertEqual(reply_em, "Oof, rough. Can you check? Plain clause.")
+
         for raw_punct in ("[NO_REPLY].", "。[NO_REPLY]。"):
             with self.subTest(raw_punct=raw_punct, mode="clause"):
                 pushed_c, reply_c = _run_with_sse(

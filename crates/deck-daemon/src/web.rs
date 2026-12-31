@@ -19,7 +19,7 @@ use deck_audio_in::ChimeKind;
 use deck_core::{
     extract_emotion_tag, is_safe_avatar_id, AssistantState, AudioSettingsPatch, AvatarInfo,
     AvatarManifest, ControlFrame, StateEvent, TimerStatus, TrainingStatus, UiSnapshot,
-    ALLOWED_EMOTIONS, API_VERSION,
+    ALLOWED_EMOTIONS, ALLOWED_VOCAL_CUES, API_VERSION,
 };
 use deck_harness::HarnessEvent;
 use deck_session::{detect_current_session, execute_switch_plan, plan_switch, SessionMode};
@@ -622,8 +622,15 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DemuxEvent {
+    Text(String),
+    Emotion(String),
+    VocalCue(String),
+}
+
 #[derive(Default)]
-struct StreamingTagFilter {
+struct StreamingTagDemuxer {
     buf: String,
     in_xml_think: bool,
     trim_leading_ws: bool,
@@ -631,7 +638,9 @@ struct StreamingTagFilter {
     emotion_dirty: bool,
 }
 
-impl StreamingTagFilter {
+impl StreamingTagDemuxer {
+    const MAX_TAG_BUF_CHARS: usize = 16;
+
     fn emotion(&self) -> Option<&str> {
         self.current_emotion.as_deref()
     }
@@ -651,15 +660,15 @@ impl StreamingTagFilter {
         self.trim_leading_ws = false;
     }
 
-    fn push(&mut self, chunk: &str) -> Option<String> {
+    fn push(&mut self, chunk: &str) -> Vec<DemuxEvent> {
         if chunk.is_empty() {
-            return None;
+            return Vec::new();
         }
         self.buf.push_str(chunk);
         self.drain(false)
     }
 
-    fn finish(&mut self) -> Option<String> {
+    fn finish(&mut self) -> Vec<DemuxEvent> {
         self.drain(true)
     }
 
@@ -670,13 +679,14 @@ impl StreamingTagFilter {
         }
     }
 
-    fn could_be_emotion_prefix(after_open: &str) -> bool {
+    fn could_be_tag_prefix(after_open: &str) -> bool {
         let trimmed = after_open.trim_start();
         if trimmed.is_empty() {
             return true;
         }
         let lower = trimmed.to_ascii_lowercase();
         ALLOWED_EMOTIONS.iter().any(|e| e.starts_with(&lower))
+            || ALLOWED_VOCAL_CUES.iter().any(|c| c.starts_with(&lower))
     }
 
     fn could_be_xml_open_prefix(s: &str) -> bool {
@@ -706,7 +716,14 @@ impl StreamingTagFilter {
         out.push_str(slice);
     }
 
-    fn drain(&mut self, eof: bool) -> Option<String> {
+    fn flush_text(out: &mut String, events: &mut Vec<DemuxEvent>) {
+        if !out.is_empty() {
+            events.push(DemuxEvent::Text(std::mem::take(out)));
+        }
+    }
+
+    fn drain(&mut self, eof: bool) -> Vec<DemuxEvent> {
+        let mut events = Vec::new();
         let mut out = String::new();
         loop {
             if self.buf.is_empty() {
@@ -799,7 +816,17 @@ impl StreamingTagFilter {
                 if ALLOWED_EMOTIONS.contains(&tag.as_str()) {
                     let total_len = open_len + rel_end + close_ch.len_utf8();
                     self.buf.drain(..total_len);
+                    Self::flush_text(&mut out, &mut events);
                     self.set_emotion(&tag);
+                    events.push(DemuxEvent::Emotion(tag));
+                    self.trim_leading_ws = true;
+                    continue;
+                }
+                if ALLOWED_VOCAL_CUES.contains(&tag.as_str()) {
+                    let total_len = open_len + rel_end + close_ch.len_utf8();
+                    self.buf.drain(..total_len);
+                    Self::flush_text(&mut out, &mut events);
+                    events.push(DemuxEvent::VocalCue(tag));
                     self.trim_leading_ws = true;
                     continue;
                 }
@@ -808,14 +835,18 @@ impl StreamingTagFilter {
                 continue;
             }
 
-            if !eof && self.buf.chars().count() <= 32 && Self::could_be_emotion_prefix(after_open) {
+            if !eof
+                && self.buf.chars().count() <= Self::MAX_TAG_BUF_CHARS
+                && Self::could_be_tag_prefix(after_open)
+            {
                 break;
             }
             let open: String = self.buf.drain(..open_len).collect();
             self.emit_text(&mut out, &open);
         }
 
-        (!out.is_empty()).then_some(out)
+        Self::flush_text(&mut out, &mut events);
+        events
     }
 }
 
@@ -871,7 +902,7 @@ async fn post_voice_prompt(
                 Ok(mut rx) => {
                     let mut segment_reply = String::new();
                     let mut err_msg = None;
-                    let mut filter = StreamingTagFilter::default();
+                    let mut demuxer = StreamingTagDemuxer::default();
                     let ack_delay_ms = task_state.tts_cfg.ack_delay_ms.filter(|&ms| ms > 0);
                     let mut ack_played = false;
                     let ack_sleep = async {
@@ -895,16 +926,18 @@ async fn post_voice_prompt(
                         };
                         match ev {
                             HarnessEvent::Delta(chunk) => {
-                                if let Some(clean_delta) = filter.push(&chunk) {
-                                    segment_reply.push_str(&clean_delta);
+                                for dev in demuxer.push(&chunk) {
+                                    if let DemuxEvent::Text(clean_delta) = dev {
+                                        segment_reply.push_str(&clean_delta);
+                                    }
                                 }
                             }
                             HarnessEvent::SegmentBoundary => {
-                                filter.reset_segment();
+                                demuxer.reset_segment();
                                 segment_reply.clear();
                             }
                             HarnessEvent::ToolCall { name, args } => {
-                                filter.reset_segment();
+                                demuxer.reset_segment();
                                 segment_reply.clear();
                                 tracing::info!(tool = %name, args = %args, "harness tool call");
                             }
@@ -922,8 +955,10 @@ async fn post_voice_prompt(
                                 );
                             }
                             HarnessEvent::Done => {
-                                if let Some(pending) = filter.finish() {
-                                    segment_reply.push_str(&pending);
+                                for dev in demuxer.finish() {
+                                    if let DemuxEvent::Text(pending) = dev {
+                                        segment_reply.push_str(&pending);
+                                    }
                                 }
                                 if !segment_reply.is_empty() {
                                     let _ = task_state.ws_tx.send(WsMessage::HarnessDelta {
@@ -942,7 +977,7 @@ async fn post_voice_prompt(
                     if let Some(msg) = err_msg {
                         Err(msg)
                     } else {
-                        Ok((filter.emotion().map(ToOwned::to_owned), segment_reply))
+                        Ok((demuxer.emotion().map(ToOwned::to_owned), segment_reply))
                     }
                 }
                 Err(err) => Err(err.to_string()),
@@ -1465,6 +1500,71 @@ impl StreamingClauseSplitter {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VoiceClause {
+    index: usize,
+    text: String,
+    emotion: String,
+    nonverbals: Vec<String>,
+}
+
+struct MoodClauseChunker {
+    current_emotion: String,
+    pending_nonverbals: Vec<String>,
+    splitter: StreamingClauseSplitter,
+}
+
+impl Default for MoodClauseChunker {
+    fn default() -> Self {
+        Self {
+            current_emotion: "neutral".to_string(),
+            pending_nonverbals: Vec::new(),
+            splitter: StreamingClauseSplitter::default(),
+        }
+    }
+}
+
+impl MoodClauseChunker {
+    fn wrap_clauses(&mut self, raw: Vec<(usize, String)>) -> Vec<VoiceClause> {
+        raw.into_iter()
+            .map(|(index, text)| VoiceClause {
+                index,
+                text,
+                emotion: self.current_emotion.clone(),
+                nonverbals: std::mem::take(&mut self.pending_nonverbals),
+            })
+            .collect()
+    }
+
+    fn push(&mut self, event: DemuxEvent) -> Vec<VoiceClause> {
+        match event {
+            DemuxEvent::Text(text) => {
+                let raw = self.splitter.push(&text);
+                self.wrap_clauses(raw)
+            }
+            DemuxEvent::Emotion(em) => {
+                let raw = self.splitter.finish();
+                let flushed = self.wrap_clauses(raw);
+                self.current_emotion = em;
+                flushed
+            }
+            DemuxEvent::VocalCue(cue) => {
+                self.pending_nonverbals.push(cue);
+                Vec::new()
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Vec<VoiceClause> {
+        let raw = self.splitter.finish();
+        self.wrap_clauses(raw)
+    }
+}
+
+fn render_clause_for_tts(text: &str, _emotion: &str, _nonverbals: &[String]) -> String {
+    text.to_string()
+}
+
 struct CancelOnDrop(tokio::sync::watch::Sender<bool>);
 
 impl CancelOnDrop {
@@ -1716,16 +1816,16 @@ async fn post_voice_turn(
                 .map_err(|e| e.to_string())?;
 
             let mut segment_reply = String::new();
+            let mut segment_events: Vec<DemuxEvent> = Vec::new();
             let mut err_msg = None;
-            let mut filter = StreamingTagFilter::default();
-            let mut splitter = StreamingClauseSplitter::default();
+            let mut demuxer = StreamingTagDemuxer::default();
             let mut emotion_sent = false;
 
             while let Some(ev) = rx_ev.recv().await {
                 match ev {
                     HarnessEvent::Delta(chunk) => {
-                        let clean_opt = filter.push(&chunk);
-                        if let Some(em) = filter.take_emotion_update() {
+                        let events = demuxer.push(&chunk);
+                        if let Some(em) = demuxer.take_emotion_update() {
                             emotion_sent = true;
                             {
                                 let mut hub = task_state.hub.write().await;
@@ -1740,17 +1840,22 @@ async fn post_voice_turn(
                                 return Err("client disconnected".into());
                             }
                         }
-                        if let Some(clean_delta) = clean_opt {
-                            segment_reply.push_str(&clean_delta);
+                        for dev in events {
+                            if let DemuxEvent::Text(ref clean_delta) = dev {
+                                segment_reply.push_str(clean_delta);
+                            }
+                            segment_events.push(dev);
                         }
                     }
                     HarnessEvent::SegmentBoundary => {
-                        filter.reset_segment();
+                        demuxer.reset_segment();
                         segment_reply.clear();
+                        segment_events.clear();
                     }
                     HarnessEvent::ToolCall { name, args } => {
-                        filter.reset_segment();
+                        demuxer.reset_segment();
                         segment_reply.clear();
+                        segment_events.clear();
                         tracing::info!(tool = %name, args = %args, "voice turn tool call");
                         let _ = tx
                             .send(Ok(sse_json(
@@ -1795,8 +1900,11 @@ async fn post_voice_turn(
                         )));
                     }
                     HarnessEvent::Done => {
-                        if let Some(pending) = filter.finish() {
-                            segment_reply.push_str(&pending);
+                        for dev in demuxer.finish() {
+                            if let DemuxEvent::Text(ref pending) = dev {
+                                segment_reply.push_str(pending);
+                            }
+                            segment_events.push(dev);
                         }
                         cancel_feedback();
                         if !segment_reply.is_empty() {
@@ -1807,21 +1915,24 @@ async fn post_voice_turn(
                             let _ = tx
                                 .send(Ok(sse_json("delta", json!({ "delta": segment_reply }))))
                                 .await;
-                            for (idx, clause) in splitter.push(&segment_reply) {
-                                let _ = tx
-                                    .send(Ok(sse_json(
-                                        "clause",
-                                        json!({ "clause": clause, "index": idx }),
-                                    )))
-                                    .await;
+                            let mut chunker = MoodClauseChunker::default();
+                            let mut clauses = Vec::new();
+                            for dev in segment_events.drain(..) {
+                                clauses.extend(chunker.push(dev));
                             }
-                            for (idx, clause) in splitter.finish() {
-                                let _ = tx
-                                    .send(Ok(sse_json(
-                                        "clause",
-                                        json!({ "clause": clause, "index": idx }),
-                                    )))
-                                    .await;
+                            clauses.extend(chunker.finish());
+                            for vc in clauses {
+                                let tts_text =
+                                    render_clause_for_tts(&vc.text, &vc.emotion, &vc.nonverbals);
+                                let mut payload = json!({
+                                    "clause": tts_text,
+                                    "index": vc.index,
+                                    "emotion": vc.emotion,
+                                });
+                                if !vc.nonverbals.is_empty() {
+                                    payload["nonverbals"] = json!(vc.nonverbals);
+                                }
+                                let _ = tx.send(Ok(sse_json("clause", payload))).await;
                             }
                         }
                         break;
@@ -1837,7 +1948,7 @@ async fn post_voice_turn(
             if let Some(msg) = err_msg {
                 Err(msg)
             } else {
-                Ok((filter.emotion().map(ToOwned::to_owned), emotion_sent, segment_reply))
+                Ok((demuxer.emotion().map(ToOwned::to_owned), emotion_sent, segment_reply))
             }
         };
 
@@ -4076,140 +4187,308 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn streaming_tag_filter_handles_split_and_duplicate_tags() {
-        let mut s = StreamingTagFilter::default();
-        assert_eq!(s.push("[hap"), None);
-        assert_eq!(s.push("py] "), None);
-        assert_eq!(s.emotion(), Some("happy"));
-        assert_eq!(s.push("Hello!"), Some("Hello!".into()));
-        assert_eq!(s.push(" More"), Some(" More".into()));
-
-        let mut s2 = StreamingTagFilter::default();
-        assert_eq!(s2.push("【happy】 [curious] Hi!"), Some("Hi!".into()));
-        assert_eq!(s2.emotion(), Some("curious"));
-
-        let mut s3 = StreamingTagFilter::default();
-        assert_eq!(s3.push("[unknown] Keep"), Some("[unknown] Keep".into()));
-        assert_eq!(s3.emotion(), None);
-
-        let mut s4 = StreamingTagFilter::default();
-        assert_eq!(s4.push("[incomplete"), Some("[incomplete".into()));
-        assert_eq!(s4.finish(), None);
+    fn collect_demux_text(events: Vec<DemuxEvent>) -> Option<String> {
+        let mut s = String::new();
+        for ev in events {
+            if let DemuxEvent::Text(t) = ev {
+                s.push_str(&t);
+            }
+        }
+        (!s.is_empty()).then_some(s)
     }
 
     #[test]
-    fn streaming_tag_filter_handles_bpe_split_tokens_and_whitespace_tail() {
-        let mut s = StreamingTagFilter::default();
+    fn streaming_tag_demuxer_handles_split_and_duplicate_tags() {
+        let mut s = StreamingTagDemuxer::default();
+        assert_eq!(s.push("[hap"), vec![]);
+        assert_eq!(s.push("py] "), vec![DemuxEvent::Emotion("happy".into())]);
+        assert_eq!(s.emotion(), Some("happy"));
+        assert_eq!(s.push("Hello!"), vec![DemuxEvent::Text("Hello!".into())]);
+        assert_eq!(s.push(" More"), vec![DemuxEvent::Text(" More".into())]);
+
+        let mut s2 = StreamingTagDemuxer::default();
+        assert_eq!(
+            s2.push("【happy】 [curious] Hi!"),
+            vec![
+                DemuxEvent::Emotion("happy".into()),
+                DemuxEvent::Emotion("curious".into()),
+                DemuxEvent::Text("Hi!".into()),
+            ]
+        );
+        assert_eq!(s2.emotion(), Some("curious"));
+
+        let mut s3 = StreamingTagDemuxer::default();
+        assert_eq!(
+            collect_demux_text(s3.push("[unknown] Keep")),
+            Some("[unknown] Keep".into())
+        );
+        assert_eq!(s3.emotion(), None);
+
+        let mut s4 = StreamingTagDemuxer::default();
+        assert_eq!(
+            collect_demux_text(s4.push("[incomplete")),
+            Some("[incomplete".into())
+        );
+        assert_eq!(s4.finish(), vec![]);
+    }
+
+    #[test]
+    fn streaming_tag_demuxer_handles_bpe_split_tokens_and_whitespace_tail() {
+        let mut s = StreamingTagDemuxer::default();
         let mut reply = String::new();
         for chunk in ["[", "happy", "]", " Hello"] {
-            if let Some(clean) = s.push(chunk) {
+            if let Some(clean) = collect_demux_text(s.push(chunk)) {
                 reply.push_str(&clean);
             }
         }
-        if let Some(tail) = s.finish() {
+        if let Some(tail) = collect_demux_text(s.finish()) {
             reply.push_str(&tail);
         }
         assert_eq!(reply, "Hello");
         assert_eq!(s.emotion(), Some("happy"));
 
-        let mut s_ws = StreamingTagFilter::default();
-        assert_eq!(s_ws.push("["), None);
-        assert_eq!(s_ws.push("curious"), None);
-        assert_eq!(s_ws.push("]"), None);
-        assert_eq!(s_ws.push("   \n\t "), None);
-        assert_eq!(s_ws.finish(), None);
+        let mut s_ws = StreamingTagDemuxer::default();
+        assert_eq!(s_ws.push("["), vec![]);
+        assert_eq!(s_ws.push("curious"), vec![]);
+        assert_eq!(s_ws.push("]"), vec![DemuxEvent::Emotion("curious".into())]);
+        assert_eq!(s_ws.push("   \n\t "), vec![]);
+        assert_eq!(s_ws.finish(), vec![]);
         assert_eq!(s_ws.emotion(), Some("curious"));
     }
 
     #[test]
-    fn streaming_tag_filter_treats_thinking_as_emotion_and_strips_xml() {
+    fn streaming_tag_demuxer_emits_moods_and_vocal_cues_and_strips_xml() {
         // [thinking] is treated strictly as an avatar emotion tag, never suppressing speech
-        let mut f = StreamingTagFilter::default();
-        assert_eq!(f.push("[thinking] final answer"), Some("final answer".into()));
+        let mut f = StreamingTagDemuxer::default();
+        assert_eq!(
+            f.push("[thinking] final answer"),
+            vec![
+                DemuxEvent::Emotion("thinking".into()),
+                DemuxEvent::Text("final answer".into()),
+            ]
+        );
         assert_eq!(f.take_emotion_update().as_deref(), Some("thinking"));
         assert_eq!(f.take_emotion_update(), None);
-        assert_eq!(f.finish(), None);
+        assert_eq!(f.finish(), vec![]);
 
         // Inline tag transition emits both texts and updates emotion live
-        let mut f2 = StreamingTagFilter::default();
+        let mut f2 = StreamingTagDemuxer::default();
         assert_eq!(
             f2.push("[thinking] step 1 "),
-            Some("step 1 ".into())
+            vec![
+                DemuxEvent::Emotion("thinking".into()),
+                DemuxEvent::Text("step 1 ".into()),
+            ]
         );
         assert_eq!(f2.take_emotion_update().as_deref(), Some("thinking"));
-        assert_eq!(f2.push("[happy] done"), Some("done".into()));
+        assert_eq!(
+            f2.push("[happy] done"),
+            vec![
+                DemuxEvent::Emotion("happy".into()),
+                DemuxEvent::Text("done".into()),
+            ]
+        );
         assert_eq!(f2.take_emotion_update().as_deref(), Some("happy"));
-        assert_eq!(f2.finish(), None);
+        assert_eq!(f2.finish(), vec![]);
 
         // Chunk-split tags
-        let mut f3 = StreamingTagFilter::default();
-        assert_eq!(f3.push("[thin"), None);
-        assert_eq!(f3.push("king] "), None);
+        let mut f3 = StreamingTagDemuxer::default();
+        assert_eq!(f3.push("[thin"), vec![]);
+        assert_eq!(f3.push("king] "), vec![DemuxEvent::Emotion("thinking".into())]);
         assert_eq!(f3.take_emotion_update().as_deref(), Some("thinking"));
-        assert_eq!(f3.push("visible"), Some("visible".into()));
-        assert_eq!(f3.push("[sa"), None);
-        assert_eq!(f3.push("d] ok"), Some("ok".into()));
+        assert_eq!(f3.push("visible"), vec![DemuxEvent::Text("visible".into())]);
+        assert_eq!(f3.push("[sa"), vec![]);
+        assert_eq!(
+            f3.push("d] ok"),
+            vec![
+                DemuxEvent::Emotion("sad".into()),
+                DemuxEvent::Text("ok".into()),
+            ]
+        );
         assert_eq!(f3.take_emotion_update().as_deref(), Some("sad"));
 
         // Full-width emotion tags
-        let mut f4 = StreamingTagFilter::default();
-        assert_eq!(f4.push("【thinking】hello【sad】ok"), Some("hellook".into()));
+        let mut f4 = StreamingTagDemuxer::default();
+        assert_eq!(
+            f4.push("【thinking】hello【sad】ok"),
+            vec![
+                DemuxEvent::Emotion("thinking".into()),
+                DemuxEvent::Text("hello".into()),
+                DemuxEvent::Emotion("sad".into()),
+                DemuxEvent::Text("ok".into()),
+            ]
+        );
         assert_eq!(f4.emotion(), Some("sad"));
 
-        // XML <think>...</think> and <thinking>...</thinking> remain stripped
-        let mut f5 = StreamingTagFilter::default();
-        assert_eq!(f5.push("<think>inner</think>outer"), Some("outer".into()));
-        assert_eq!(f5.push(" <thinking>more</thinking>end"), Some(" end".into()));
+        // Vocal cues [sigh] / [laugh] / 【laugh】 (case-insensitive, chunk-split)
+        let mut fc = StreamingTagDemuxer::default();
+        assert_eq!(
+            fc.push("[sigh] rough day. 【LAUGH】 [la"),
+            vec![
+                DemuxEvent::VocalCue("sigh".into()),
+                DemuxEvent::Text("rough day. ".into()),
+                DemuxEvent::VocalCue("laugh".into()),
+            ]
+        );
+        assert_eq!(
+            fc.push("ugh] jk!"),
+            vec![
+                DemuxEvent::VocalCue("laugh".into()),
+                DemuxEvent::Text("jk!".into()),
+            ]
+        );
+        assert_eq!(fc.emotion(), None);
 
-        let mut f6 = StreamingTagFilter::default();
+        // XML <think>...</think> and <thinking>...</thinking> remain stripped
+        let mut f5 = StreamingTagDemuxer::default();
+        assert_eq!(
+            collect_demux_text(f5.push("<think>inner</think>outer")),
+            Some("outer".into())
+        );
+        assert_eq!(
+            collect_demux_text(f5.push(" <thinking>more</thinking>end")),
+            Some(" end".into())
+        );
+
+        let mut f6 = StreamingTagDemuxer::default();
         let mut out = String::new();
         for chunk in ["<thi", "nk>inner</th", "ink>outer"] {
-            if let Some(s) = f6.push(chunk) {
+            if let Some(s) = collect_demux_text(f6.push(chunk)) {
                 out.push_str(&s);
             }
         }
-        if let Some(tail) = f6.finish() {
+        if let Some(tail) = collect_demux_text(f6.finish()) {
             out.push_str(&tail);
         }
         assert_eq!(out, "outer");
 
         // Unknown tags and comparisons preserved
-        let mut f7 = StreamingTagFilter::default();
-        assert_eq!(f7.push("[foo] bar"), Some("[foo] bar".into()));
-        assert_eq!(f7.push(" 2 < 3 and 4 > 1"), Some(" 2 < 3 and 4 > 1".into()));
-        assert_eq!(f7.push(" [2026-12-30] log"), Some(" [2026-12-30] log".into()));
+        let mut f7 = StreamingTagDemuxer::default();
+        assert_eq!(
+            collect_demux_text(f7.push("[1] [foo] bar")),
+            Some("[1] [foo] bar".into())
+        );
+        assert_eq!(
+            collect_demux_text(f7.push(" 2 < 3 and 4 > 1")),
+            Some(" 2 < 3 and 4 > 1".into())
+        );
+        assert_eq!(
+            collect_demux_text(f7.push(" [2026-12-30] log")),
+            Some(" [2026-12-30] log".into())
+        );
+
+        // Safety cap (>16 chars unclosed '[' flushed immediately)
+        let mut f_cap = StreamingTagDemuxer::default();
+        let long_open = format!("[{}", " ".repeat(17));
+        assert_eq!(
+            collect_demux_text(f_cap.push(&long_open)),
+            Some(long_open)
+        );
+        assert_eq!(f_cap.finish(), vec![]);
 
         // Nested '<' inside <think> resyncs to closing tag
-        let mut f8 = StreamingTagFilter::default();
-        assert_eq!(f8.push("<think>a < 5</think>outer"), Some("outer".into()));
-        assert_eq!(f8.finish(), None);
+        let mut f8 = StreamingTagDemuxer::default();
+        assert_eq!(
+            collect_demux_text(f8.push("<think>a < 5</think>outer")),
+            Some("outer".into())
+        );
+        assert_eq!(f8.finish(), vec![]);
 
         // Case-insensitive multiline <THINK>...</THINK>
-        let mut f9 = StreamingTagFilter::default();
+        let mut f9 = StreamingTagDemuxer::default();
         assert_eq!(
-            f9.push("<THINK>\nline1\nline2\n</THINK>done"),
+            collect_demux_text(f9.push("<THINK>\nline1\nline2\n</THINK>done")),
             Some("done".into())
         );
-        assert_eq!(f9.finish(), None);
+        assert_eq!(f9.finish(), vec![]);
 
-        // reset_segment() clears partial buffered tag
-        let mut f10 = StreamingTagFilter::default();
-        assert_eq!(f10.push("[thin"), None);
+        // reset_segment() clears partial buffered tag without dropping current_emotion
+        let mut f10 = StreamingTagDemuxer::default();
+        let _ = f10.push("[happy] hi ");
+        assert_eq!(f10.push("[thin"), vec![]);
         f10.reset_segment();
-        assert_eq!(f10.push("hello"), Some("hello".into()));
-        assert_eq!(f10.finish(), None);
+        assert_eq!(f10.push("hello"), vec![DemuxEvent::Text("hello".into())]);
+        assert_eq!(f10.emotion(), Some("happy"));
+        assert_eq!(f10.finish(), vec![]);
 
-        // [thinking] with no following text yields None at finish()
-        let mut f11 = StreamingTagFilter::default();
-        assert_eq!(f11.push("[thinking]"), None);
-        assert_eq!(f11.finish(), None);
+        // [thinking] with no following text yields no text at finish()
+        let mut f11 = StreamingTagDemuxer::default();
+        assert_eq!(f11.push("[thinking]"), vec![DemuxEvent::Emotion("thinking".into())]);
+        assert_eq!(f11.finish(), vec![]);
         assert_eq!(f11.emotion(), Some("thinking"));
 
         // XML <think>...</think> with no following text never emits text
-        let mut f12 = StreamingTagFilter::default();
-        assert_eq!(f12.push("<think>secret</think>"), None);
-        assert_eq!(f12.finish(), None);
+        let mut f12 = StreamingTagDemuxer::default();
+        assert_eq!(f12.push("<think>secret</think>"), vec![]);
+        assert_eq!(f12.finish(), vec![]);
+    }
+
+    #[test]
+    fn mood_clause_chunker_splits_on_emotion_and_attaches_nonverbals() {
+        let mut chunker = MoodClauseChunker::default();
+        let mut out = Vec::new();
+        out.extend(chunker.push(DemuxEvent::Text("Oof, rough. ".into())));
+        out.extend(chunker.push(DemuxEvent::Emotion("sad".into())));
+        out.extend(chunker.push(DemuxEvent::Text("Can you check?".into())));
+        out.extend(chunker.finish());
+        assert_eq!(
+            out,
+            vec![
+                VoiceClause {
+                    index: 0,
+                    text: "Oof, rough.".into(),
+                    emotion: "neutral".into(),
+                    nonverbals: vec![],
+                },
+                VoiceClause {
+                    index: 1,
+                    text: "Can you check?".into(),
+                    emotion: "sad".into(),
+                    nonverbals: vec![],
+                },
+            ]
+        );
+
+        let mut chunker2 = MoodClauseChunker::default();
+        let mut out2 = Vec::new();
+        out2.extend(chunker2.push(DemuxEvent::VocalCue("laugh".into())));
+        out2.extend(chunker2.push(DemuxEvent::Emotion("happy".into())));
+        out2.extend(chunker2.push(DemuxEvent::Text("Nice!".into())));
+        out2.extend(chunker2.finish());
+        assert_eq!(
+            out2,
+            vec![VoiceClause {
+                index: 0,
+                text: "Nice!".into(),
+                emotion: "happy".into(),
+                nonverbals: vec!["laugh".into()],
+            }]
+        );
+
+        // Mid-sentence emotion tag force-flushes buffered text with the OLD emotion first
+        let mut chunker3 = MoodClauseChunker::default();
+        let mut out3 = Vec::new();
+        out3.extend(chunker3.push(DemuxEvent::Text("Wait a second ".into())));
+        out3.extend(chunker3.push(DemuxEvent::Emotion("surprised".into())));
+        out3.extend(chunker3.push(DemuxEvent::Text("it worked!".into())));
+        out3.extend(chunker3.finish());
+        assert_eq!(
+            out3,
+            vec![
+                VoiceClause {
+                    index: 0,
+                    text: "Wait a second".into(),
+                    emotion: "neutral".into(),
+                    nonverbals: vec![],
+                },
+                VoiceClause {
+                    index: 1,
+                    text: "it worked!".into(),
+                    emotion: "surprised".into(),
+                    nonverbals: vec![],
+                },
+            ]
+        );
     }
 
     #[test]
@@ -4525,6 +4804,85 @@ mod tests {
                 "{stream_body}"
             );
         }
+    }
+
+    struct MultiMoodMockHarness;
+
+    #[async_trait::async_trait]
+    impl deck_harness::AgentHarness for MultiMoodMockHarness {
+        async fn send_turn(
+            &self,
+            _prompt: &str,
+        ) -> Result<mpsc::Receiver<HarnessEvent>, deck_harness::HarnessError> {
+            let (tx, rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                for chunk in ["Oof, rough. ", "[sad] Can you check? ", "[laugh] [happy] Nice!"] {
+                    let _ = tx.send(HarnessEvent::Delta(chunk.into())).await;
+                }
+                let _ = tx.send(HarnessEvent::Done).await;
+            });
+            Ok(rx)
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_turn_sse_emits_per_clause_emotion_and_nonverbals() {
+        let mut cfg = AppConfig::default();
+        cfg.web.ui_dir = Some("/nonexistent/deck-assistant-ui-test-dir".into());
+        let mut state = AppState::new(&cfg, Box::new(MultiMoodMockHarness), false);
+        Arc::get_mut(&mut state).unwrap().ui_state_path = None;
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/voice/turn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "text": "status?" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+
+        let mut clauses = Vec::new();
+        let mut delta_text = String::new();
+        let mut done_reply = String::new();
+        let mut cur_event = String::new();
+        for line in body.lines() {
+            if let Some(ev) = line.strip_prefix("event: ") {
+                cur_event = ev.trim().to_string();
+            } else if let Some(data) = line.strip_prefix("data: ") {
+                let v: Value = serde_json::from_str(data).unwrap();
+                match cur_event.as_str() {
+                    "clause" => clauses.push(v),
+                    "delta" => delta_text.push_str(v["delta"].as_str().unwrap_or("")),
+                    "done" => done_reply = v["reply"].as_str().unwrap_or("").to_string(),
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(delta_text, "Oof, rough. Can you check? Nice!");
+        assert_eq!(done_reply, "Oof, rough. Can you check? Nice!");
+        assert_eq!(clauses.len(), 3, "body: {body}");
+        assert_eq!(clauses[0]["clause"], "Oof, rough.");
+        assert_eq!(clauses[0]["emotion"], "neutral");
+        assert!(clauses[0].get("nonverbals").is_none());
+        assert_eq!(clauses[1]["clause"], "Can you check?");
+        assert_eq!(clauses[1]["emotion"], "sad");
+        assert!(clauses[1].get("nonverbals").is_none());
+        assert_eq!(clauses[2]["clause"], "Nice!");
+        assert_eq!(clauses[2]["emotion"], "happy");
+        assert_eq!(clauses[2]["nonverbals"], json!(["laugh"]));
     }
 
     #[tokio::test]
